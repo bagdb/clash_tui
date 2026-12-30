@@ -12,16 +12,87 @@ import panel
 TABS = ("状态", "节点", "订阅", "日志")
 MODES = {"rule": "规则", "global": "全局", "direct": "直连"}
 ACTIONS = ("启动普通代理", "启动 TUN（需 root）", "重启", "停止", "运行模式", "清理运行文件")
-SUBS = ("更新订阅链接（留空使用已保存链接）", "从本地文件导入（运行中需手动重启）")
+SUBS = ("订阅链接", "本地文件路径")
 HELP = (
-    "Tab / Shift-Tab  切换页签     q 退出     ? 关闭帮助",
-    "↑↓ 或 k/j 移动    PgUp/PgDn 翻页    Enter 确认    r 刷新",
-    "状态  在运行模式上用 ← → 或 Enter 切换规则、全局、直连",
-    "节点  [ ] 切换策略组    ← → 切换地区    / 搜索（留空清除）",
-    "      t 测速筛选结果    f 测速并切换到最快节点",
-    "订阅  输入链接或文件路径，退格删除，Enter 提交，Esc 取消",
-    "日志  ↑↓ 滚动，r 重新读取并跳到末尾",
+    ("Tab / Shift-Tab", "切换页签"),
+    ("↑↓  k/j", "移动或选择输入框"),
+    ("PgUp/PgDn  g/G", "翻页、跳首尾（列表）"),
+    ("Enter  r", "确认、刷新（日志跳末尾）"),
+    ("?  q", "关闭帮助、退出"),
+    ("← → / Enter", "状态 · 切换运行模式"),
+    ("[ ]  ← →", "节点 · 切换组、地区"),
+    ("/", "节点 · 搜索，留空清除"),
+    ("t / f", "测速筛选结果 / 切到最快节点"),
+    ("输入或 Enter", "订阅 · 编辑当前框"),
+    ("退格  Enter  Esc", "删除、提交、取消"),
 )
+BOLD, DIM, REV = curses.A_BOLD, curses.A_DIM, curses.A_REVERSE
+
+
+def palette():
+    styles = {"normal": 0, "cyan": BOLD, "green": BOLD, "yellow": BOLD,
+              "red": REV | BOLD, "dim": DIM}
+    result = {(key, selected): attr | (REV if selected else 0)
+              for key, attr in styles.items() for selected in (False, True)}
+    if curses.has_colors() and curses.COLORS >= 8:
+        try:
+            curses.use_default_colors()
+            background = -1
+        except curses.error:
+            background = curses.COLOR_BLACK
+        default = -1 if background == -1 else curses.COLOR_WHITE
+        colors = {"normal": default, "dim": default, "cyan": curses.COLOR_CYAN,
+                  "green": curses.COLOR_GREEN, "yellow": curses.COLOR_YELLOW,
+                  "red": curses.COLOR_RED}
+        for i, (key, selected) in enumerate(result, 1):
+            if i >= curses.COLOR_PAIRS:
+                break
+            try:
+                fg = curses.COLOR_WHITE if selected and key in ("normal", "dim") else colors[key]
+                curses.init_pair(i, fg, curses.COLOR_BLUE if selected else background)
+                result[key, selected] = curses.color_pair(i) | (DIM if key == "dim" else 0)
+            except curses.error:
+                break
+    return result
+
+
+def delay_level(ms, tested=False):
+    if ms is None and not tested:
+        return "dim"
+    if not ms or ms < 0 or ms > 400:
+        return "red"
+    return "green" if ms < 150 else "yellow"
+
+
+def message_level(message):
+    if any(word in message for word in ("失败", "错误", "超时", "无可用", "异常")):
+        return "red"
+    if not message or message.startswith(("处理中", "测速 ")):
+        return "cyan"
+    return "green"
+
+
+def scrollbar(top, count, height):
+    if height <= 0 or count <= height:
+        return 0, max(0, height)
+    size = max(1, height * height // count)
+    return round((height - size) * top / (count - height)), size
+
+
+def edit_text(value, raw):
+    if KEYS.get(raw) == "erase":
+        return value[:-1]
+    return value + raw if isinstance(raw, str) and raw.isprintable() else value
+
+
+def cells(text):
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def input_tail(value, width):
+    return clip(reversed(value), width)[::-1]
+
+
 KEYS = {
     curses.KEY_UP: "up", "k": "up", curses.KEY_DOWN: "down", "j": "down",
     curses.KEY_LEFT: "left", curses.KEY_RIGHT: "right",
@@ -114,14 +185,8 @@ class App:
         self.cancel = threading.Event()
         self.refresh = self.job = None
         self.due = 0
-        self.accent = curses.A_BOLD
-        if curses.has_colors() and curses.COLORS >= 8:
-            try:
-                curses.use_default_colors()
-                curses.init_pair(1, curses.COLOR_CYAN, -1)
-                self.accent |= curses.color_pair(1)
-            except curses.error:
-                pass
+        self.styles = palette()
+        self.fields = ["", ""]
 
     def refilter(self):
         self.active = next((g for g in self.groups if g["name"] == self.group), {})
@@ -144,7 +209,7 @@ class App:
                     self.group = (first or (self.groups or [{}])[0]).get("name", "")
                 self.refilter()
             except Exception as error:
-                self.message = str(error)
+                self.message = f"失败：{error}"
             self.refresh = None
             self.due = time.monotonic() + 5
         finished = self.job and self.job.done()
@@ -161,53 +226,171 @@ class App:
         if not self.job and not self.refresh and time.monotonic() >= self.due:
             self.refresh = self.pool.submit(snapshot)
 
-    def put(self, y, line, attr=0):
-        if 0 <= y < self.h:
+    def items(self):
+        return {"状态": ACTIONS, "订阅": SUBS, "节点": self.rows, "日志": self.logs}[self.tab]
+
+    def put(self, y, x, line, color="normal", attr=0, end=None, selected=False):
+        limit = min(self.w - 1, end if end is not None else self.w)
+        if 0 <= y < self.h and 0 <= x < limit:
+            part = clip(line, limit - x)
             try:
-                self.screen.addstr(y, 0, clip(line, self.w - 1), attr)
+                self.screen.addstr(y, x, part, self.styles[color, selected] | attr)
             except curses.error:
                 pass
+            return x + cells(part)
+        return x
+
+    def box(self, y, x, h, w, title="", focus=False, clear=False):
+        if w < 2 or h < 2:
+            return
+        color = "cyan" if focus else "dim"
+        for offset, corners in ((0, "╭╮"), (h-1, "╰╯")):
+            self.put(y+offset, x, corners[0] + "─"*(w-2) + corners[1], color)
+        for row in range(y+1, y+h-1):
+            if clear:
+                self.put(row, x+1, " "*(w-2))
+            self.put(row, x, "│", color)
+            self.put(row, x+w-1, "│", color)
+        if title:
+            self.put(y, x+2, f" {title} ", color, BOLD, x+w-1)
+
+    def field(self, y, x, w, title, value, focus):
+        self.box(y, x, 3, w, title, focus, True)
+        tail = input_tail(value, w-5)
+        pos = self.put(y+1, x+2, tail, end=x+w-2)
+        if focus and w >= 5:
+            self.cursor = y+1, pos
+
+    def header(self, mode):
+        s = self.status
+        x = self.put(0, 0, " Mihomo ", "cyan", BOLD)
+        state, color = ("运行中", "green") if s["running"] else ("未运行", "red")
+        x = self.put(0, x, f" {state} ", color, BOLD | REV)
+        if s["running"] and s["mode"] == "tun":
+            x = self.put(0, x+1, " TUN ", "yellow", BOLD | REV)
+        for label, value in (("模式", mode), ("PID", s["pid"] or "—"),
+                             ("端口", s.get("port", panel.MIXED_PORT))):
+            x = self.put(0, x+1, label+" ", "dim")
+            x = self.put(0, x, str(value), attr=BOLD)
+        if self.start == 3:
+            x = self.put(1, 1, f"策略组 {self.group or '—'}  →  ", "dim")
+            self.put(1, x, self.active.get("now") or "—", "green", BOLD)
+        for i, tab in enumerate(TABS):
+            active = tab == self.tab
+            self.put(self.start-1, i*9, f"  {tab}  ", "cyan" if active else "dim",
+                     REV | BOLD if active else 0)
+
+    def form(self):
+        saved = self.status["subscription_saved"]
+        title = "已保存链接 · 留空复用" if saved else "尚未保存链接"
+        self.box(self.start, 0, self.h-self.start-2, self.w-1, title, True)
+        y = self.start+1
+        for i, label in enumerate(SUBS):
+            focus = i == self.index
+            if self.h-self.start < 10 and not focus:
+                continue
+            value = self.fields[i] if i else "*" * len(self.fields[i])
+            self.field(y, 2, self.w-5, label, value, focus)
+            y += 3
+        if y < self.h-3:
+            self.put(y, 3, "本地导入后，运行中的内核需手动重启", "dim", end=self.w-2)
+
+    def listing(self, items, mode):
+        n = len(items)
+        info = "Enter 执行   ← → 切换运行模式"
+        if self.tab == "节点":
+            width = max(2, (self.w-30)//3)
+            info = (f"组 {clip(self.group, width) or '—'}  地区 {clip(self.region, width)}"
+                    f"  搜索 {self.query or '—'}")
+        elif self.tab == "日志":
+            info = "日志   r 刷新至末尾"
+        title = f"{self.index+bool(n)}/{n}  {info}"
+        self.box(self.start, 0, self.height+2, self.w-1, title, True)
+        if not n:
+            msg = "暂无日志" if self.tab == "日志" else "暂无节点，请检查内核、订阅或筛选条件"
+            self.put(self.start+1, 2, msg, "dim", end=self.w-3)
+        offset, size = scrollbar(self.top, n, self.height)
+        for line in range(self.height):
+            y = self.start+1+line
+            thumb = offset <= line < offset+size
+            self.put(y, self.w-3, "█" if thumb else "░", "cyan" if thumb else "dim")
+            i = self.top+line
+            if i >= n:
+                continue
+            row = items[i]
+            selected = i == self.index
+            def write(x, text, color="normal", attr=0):
+                return self.put(y, x, text, color, attr, self.w-3, selected)
+
+            if selected:
+                write(1, " " * max(0, self.w-4))
+            if self.tab == "节点":
+                name = row["name"]
+                ms = self.delays.get(name, row["delay"])
+                level = delay_level(ms, name in self.delays)
+                delay = "—" if level == "dim" else ("超时" if not ms or ms < 0 else f"{ms} ms")
+                current = name == self.active.get("now")
+                if current:
+                    write(2, "*", "green", BOLD)
+                write(4, clip(row["country"], 8))
+                write(13, clip(delay, 9), level)
+                write(23, name, "green" if current else "normal", BOLD if current else 0)
+            else:
+                if self.tab == "状态" and i == 4:
+                    row += "  ‹ " + mode + " ›"
+                write(2, row, attr=BOLD if selected else 0)
+
+    def help_panel(self):
+        w, h = min(60, self.w-1), min(len(HELP)+2, self.h)
+        x, y = (self.w-1-w)//2, (self.h-h)//2
+        self.box(y, x, h, w, "快捷键 · ? 关闭", True, True)
+        for i, (key, desc) in enumerate(HELP[:max(0, h-2)]):
+            self.put(y+1+i, x+2, key, "yellow", BOLD, x+w-1)
+            self.put(y+1+i, x+19, desc, end=x+w-1)
 
     def draw(self):
         self.h, self.w = self.screen.getmaxyx()
-        self.height = max(1, self.h - 7)
+        self.start = 3 if self.h >= 14 else 2
+        self.height = max(1, self.h-self.start-4)
         self.screen.erase()
-        s = self.status
-        mode = MODES.get(s.get("run_mode"), "—")
-        state = {"normal": "普通", "tun": "TUN"}.get(s["mode"], "运行中") if s["running"] else "未运行"
-        self.put(0, f" Mihomo  {state} / {mode}   PID {s['pid'] or '—'}   混合端口 {s.get('port', panel.MIXED_PORT)}", self.accent)
-        self.put(1, f" 策略组 {self.group or '—'}  →  {self.active.get('now') or '—'}")
-        self.put(2, "  ".join(f"[{t}]" if t == self.tab else f" {t} " for t in TABS), self.accent)
-        items = {"状态": ACTIONS, "订阅": SUBS, "节点": self.rows, "日志": self.logs}[self.tab]
+        self.cursor = None
+        mode = MODES.get(self.status.get("run_mode"), "—")
+        self.header(mode)
+        items = self.items()
         self.index, self.top = viewport(self.index, self.top, len(items), self.height)
-        info = {"状态": "Enter 执行    ← → 切换运行模式",
-                "订阅": "已保存链接" if s["subscription_saved"] else "尚未保存链接",
-                "节点": f"[ ] 组  ← → {self.region}  / {self.query or '搜索'}  t 测速  f 最快",
-                "日志": "r 刷新至末尾"}[self.tab]
-        self.put(3, f" {self.index + bool(items)}/{len(items)}  {info}")
-        if not items:
-            self.put(4, " 暂无日志" if self.tab == "日志" else " 暂无节点，请检查内核、订阅或筛选条件")
-        for i in range(self.top, min(len(items), self.top + self.height)):
-            row = items[i]
-            if self.tab == "节点":
-                ms = self.delays.get(row["name"], row["delay"])
-                mark = "*" if row["name"] == self.active.get("now") else " "
-                row = f"{mark} {row['country']}  {str(ms)+' ms' if ms else '—'}  {row['name']}"
-            elif self.tab == "状态" and i == 4:
-                row += "  ‹ " + mode + " ›"
-            self.put(4 + i - self.top, " " + row, curses.A_REVERSE if i == self.index else 0)
-        if self.dialog == "帮助":
-            self.screen.erase()
-            for y, line in enumerate(HELP):
-                self.put(y, line)
-        self.put(self.h - 2, self.message or s.get("error", ""), self.accent)
-        hint = "Tab/Shift-Tab 切页  ↑↓ j/k 移动  Enter 确认  ? 帮助  q 退出"
+        if self.tab == "订阅":
+            self.form()
+        else:
+            self.listing(items, mode)
+        msg = self.message or self.status.get("error", "")
+        self.put(self.h-2, 1, msg, message_level(msg) if self.message else "red", BOLD)
+        hint = "Tab/Shift-Tab 切页 ↑↓/jk 移动 Enter 确认 r 刷新 ? 帮助 q 退出"
         if self.dialog == "确认":
-            hint = "停止内核并删除配置、订阅、缓存和日志？ y 确认，其他键取消"
-        elif self.dialog and self.dialog != "帮助":
-            value = "*" * len(self.value) if self.dialog == "链接" else self.value
-            hint = self.dialog + " > " + value[-max(1, (self.w - 10)//2):] + "_"
-        self.put(self.h - 1, hint, curses.A_REVERSE)
+            hint = "y 停止内核并删除配置、订阅、缓存和日志？其他键取消"
+        elif self.dialog == "搜索" or self.tab == "订阅":
+            hint = "Enter 提交 Esc 取消 Backspace 删除"
+            if self.tab == "订阅":
+                if not self.dialog:
+                    hint = "↑↓ 选框 输入/Enter 编辑 Tab 切页 ? 帮助 q 退出"
+                else:
+                    hint += " ↑↓ 换框"
+        elif self.tab == "节点":
+            hint = "/ 搜索 [] 切组 ←→ 地区 t 测速 f 最快 g/G 首尾 Tab 切页 ? 帮助 q 退出"
+        x = 1
+        for i, token in enumerate(hint.split()):
+            x = self.put(self.h-1, x, token+" ", "dim" if i%2 else "cyan", 0 if i%2 else BOLD)
+        if self.dialog == "帮助":
+            self.cursor = None
+            self.help_panel()
+        elif self.dialog == "搜索":
+            w = min(64, self.w-3)
+            self.field((self.h-3)//2, (self.w-w)//2, w, "搜索节点 · 留空清除", self.value, True)
+        try:
+            if self.cursor:
+                self.screen.move(*self.cursor)
+            curses.curs_set(int(bool(self.cursor)))
+        except curses.error:
+            pass
         self.screen.refresh()
 
     def edit(self, raw, key):
@@ -221,15 +404,8 @@ class App:
                 self.query = value
                 self.index = self.top = 0
                 self.refilter()
-            elif dialog == "链接":
-                self.submit(panel.update_subscription, value)
-            else:
-                self.submit(import_file, value)
         elif key != "esc":
-            if key == "erase":
-                self.value = self.value[:-1]
-            elif isinstance(raw, str) and raw.isprintable():
-                self.value += raw
+            self.value = edit_text(self.value, raw)
             return
         self.dialog = self.value = ""
 
@@ -246,8 +422,6 @@ class App:
                     self.submit(panel.start_core, ("normal", "tun")[i])
                 else:
                     self.submit((panel.restart_core, panel.stop_core)[i - 2])
-        elif self.tab == "订阅" and key == "enter":
-            self.dialog = ("链接", "路径")[i]
         elif self.tab == "节点" and self.rows:
             if key == "enter":
                 self.submit(panel.select_node, self.group, self.rows[i]["name"])
@@ -256,6 +430,21 @@ class App:
                             key == "f", self.events, self.cancel)
                 self.message = f"测速 0/{len(self.rows)}"
 
+    def form_key(self, raw, key):
+        i = self.index
+        if key in ("up", "down", "next", "prev") and isinstance(raw, int):
+            self.index = int(key in ("down", "next"))
+            self.dialog = ""
+        elif key == "esc":
+            self.fields[i] = self.dialog = ""
+        elif key == "enter" and (self.dialog or self.fields[i]):
+            if not self.job:
+                self.submit((panel.update_subscription, import_file)[i], self.fields[i].strip())
+                self.fields[i] = self.dialog = ""
+        elif key in ("enter", "erase") or isinstance(raw, str) and raw.isprintable():
+            self.dialog = "编辑"
+            self.fields[i] = edit_text(self.fields[i], raw)
+
     def handle(self, raw):
         key = KEYS.get(raw, raw)
         if raw == curses.KEY_RESIZE:
@@ -263,6 +452,13 @@ class App:
         if self.dialog == "帮助":
             self.dialog = ""
             return key == "q"
+        if self.tab == "订阅" and key not in ("tab", "backtab"):
+            # 编辑期间，字母快捷键也是链接或路径的一部分。
+            if self.dialog or raw not in ("q", "?", "r", "j", "k"):
+                self.form_key(raw, key)
+                return
+        if self.dialog == "编辑":
+            self.dialog = ""
         if self.dialog:
             self.edit(raw, key)
             return
@@ -282,6 +478,8 @@ class App:
                 self.read_log()
         elif key in ("up", "down", "next", "prev"):
             self.index += {"up": -1, "down": 1, "next": self.height, "prev": -self.height}[key]
+        elif key in ("g", "G") and self.tab != "订阅":
+            self.index = 0 if key == "g" else len(self.items()) - 1
         elif self.tab == "节点" and key == "/":
             self.dialog, self.value = "搜索", self.query
         elif self.tab == "节点" and key in ("[", "]", "left", "right"):
@@ -302,10 +500,6 @@ class App:
     def run(self):
         self.refilter()
         self.screen.timeout(120)
-        try:
-            curses.curs_set(0)
-        except curses.error:
-            pass
         if hasattr(curses, "set_escdelay"):
             curses.set_escdelay(40)
         try:

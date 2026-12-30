@@ -82,3 +82,49 @@ class NavigationTest(unittest.TestCase):
             path.write_text("proxies: []", encoding="utf-8-sig")
             tui.import_file(str(path))
         apply.assert_called_once_with("proxies: []")
+
+
+class DisplayTest(unittest.TestCase):
+    def test_delay_levels(self):
+        self.assertEqual([tui.delay_level(v) for v in (None, 0, 149, 150, 400, 401)],
+                         ["dim", "red", "green", "yellow", "yellow", "red"])
+        self.assertEqual(tui.delay_level(None, tested=True), "red")
+
+    def test_scrollbar(self):
+        self.assertEqual(tui.scrollbar(0, 3, 6), (0, 6))
+        self.assertEqual(tui.scrollbar(5, 20, 10), (2, 5))
+        self.assertEqual(tui.scrollbar(990, 1000, 10), (9, 1))
+        self.assertEqual(tui.scrollbar(0, 0, 0), (0, 0))
+
+    def test_edit_and_tail(self):
+        value = tui.edit_text("路径", "j")
+        self.assertEqual(tui.edit_text(value, curses.KEY_BACKSPACE), "路径")
+        self.assertEqual(tui.edit_text("", "\x7f"), "")
+        self.assertEqual(tui.input_tail(value, 3), "径j")
+        self.assertEqual(tui.input_tail(value, 2), "j")
+        self.assertEqual(tui.input_tail("https://example", 4), "mple")
+
+    def test_message_levels(self):
+        self.assertEqual(tui.message_level("已启动"), "green")
+        self.assertEqual(tui.message_level("失败：连接断开"), "red")
+        self.assertEqual(tui.message_level("测速完成，无可用结果"), "red")
+        self.assertEqual(tui.message_level("测速 1/4"), "cyan")
+
+    @patch("tui.palette", return_value={})
+    @patch("panel.core_status", return_value={})
+    @patch.object(tui.App, "submit")
+    def test_form(self, submit, status, palette):
+        app = tui.App(None, None)
+        app.tab = "订阅"
+        for key in "https://q?j":
+            app.handle(key)
+        self.assertEqual(app.fields[0], "https://q?j")
+        app.handle("\x1b")
+        self.assertEqual(app.fields[0], "")
+        app.handle("\n")
+        app.handle("\n")
+        submit.assert_called_once_with(tui.panel.update_subscription, "")
+        app.handle(curses.KEY_DOWN)
+        for key in "/tmp/file\n":
+            app.handle(key)
+        submit.assert_called_with(tui.import_file, "/tmp/file")
