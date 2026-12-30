@@ -516,6 +516,8 @@ def list_nodes():
     proxies = controller_api("GET", "/proxies").get("proxies", {})
     groups = []
     for name, info in proxies.items():
+        if name == "GLOBAL":
+            continue
         if not isinstance(info, dict) or not isinstance(info.get("all"), list):
             continue
         nodes = []

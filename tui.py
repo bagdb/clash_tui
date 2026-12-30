@@ -107,6 +107,18 @@ def cycle(items, current, step):
     return items[(items.index(current) + step) % len(items)] if current in items else items[0]
 
 
+def default_group(groups):
+    candidates = [g for g in groups if g["name"] != "GLOBAL"]
+    selectors = [g for g in candidates if str(g["type"]).lower() in ("selector", "select")]
+    for group in selectors:
+        if "节点选择" in group["name"]:
+            return group["name"]
+    if selectors:
+        return selectors[0]["name"]
+    return next((g["name"] for g in candidates if g["nodes"]),
+                candidates[0]["name"] if candidates else "")
+
+
 def filter_nodes(nodes, query="", region="全部"):
     query = query.casefold()
     return [n for n in nodes if (region == "全部" or n["country"] == region)
@@ -205,8 +217,7 @@ class App:
             try:
                 self.status, self.groups = self.refresh.result()
                 if not any(g["name"] == self.group for g in self.groups):
-                    first = next((g for g in self.groups if g["nodes"]), None)
-                    self.group = (first or (self.groups or [{}])[0]).get("name", "")
+                    self.group = default_group(self.groups)
                 self.refilter()
             except Exception as error:
                 self.message = f"失败：{error}"
@@ -289,8 +300,7 @@ class App:
             focus = i == self.index
             if self.h-self.start < 10 and not focus:
                 continue
-            value = self.fields[i] if i else "*" * len(self.fields[i])
-            self.field(y, 2, self.w-5, label, value, focus)
+            self.field(y, 2, self.w-5, label, self.fields[i], focus)
             y += 3
         if y < self.h-3:
             self.put(y, 3, "本地导入后，运行中的内核需手动重启", "dim", end=self.w-2)
@@ -308,6 +318,8 @@ class App:
         self.box(self.start, 0, self.height+2, self.w-1, title, True)
         if not n:
             msg = "暂无日志" if self.tab == "日志" else "暂无节点，请检查内核、订阅或筛选条件"
+            if self.tab == "节点" and self.active and not self.active["nodes"]:
+                msg = "本组无直属节点，请用 [ ] 切换到其他策略组"
             self.put(self.start+1, 2, msg, "dim", end=self.w-3)
         offset, size = scrollbar(self.top, n, self.height)
         for line in range(self.height):

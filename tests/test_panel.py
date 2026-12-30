@@ -13,6 +13,19 @@ os.environ.setdefault("CLASH_DIR", tempfile.mkdtemp(prefix="clash-panel-test-"))
 import panel  # noqa: E402
 
 
+class NodeTest(unittest.TestCase):
+    @patch("panel.controller_api")
+    def test_exclude_global(self, api):
+        api.return_value = {"proxies": {
+            "GLOBAL": {"type": "Selector", "all": ["香港"]},
+            "🚀节点选择": {"type": "Selector", "all": ["GLOBAL", "香港"]},
+            "香港": {"type": "Vmess"},
+        }}
+        groups = panel.list_nodes()["groups"]
+        self.assertEqual([g["name"] for g in groups], ["🚀节点选择"])
+        self.assertEqual([n["name"] for n in groups[0]["nodes"]], ["香港"])
+
+
 class PortTest(unittest.TestCase):
     def test_port_range(self):
         for value in ("1", "65535", "017890", "", "0", "-1", "65536", "1.5", "abc"):

@@ -10,6 +10,20 @@ import tui
 
 
 class NavigationTest(unittest.TestCase):
+    def test_default_group(self):
+        groups = [
+            {"name": "GLOBAL", "type": "Selector", "nodes": [{}]},
+            {"name": "节点选择测速", "type": "URLTest", "nodes": []},
+            {"name": "自动", "type": "URLTest", "nodes": [{}]},
+        ]
+        self.assertEqual(tui.default_group([]), "")
+        self.assertEqual(tui.default_group(groups[:1]), "")
+        self.assertEqual(tui.default_group(groups), "自动")
+        groups.append({"name": "漏网之鱼", "type": "Select", "nodes": []})
+        self.assertEqual(tui.default_group(groups), "漏网之鱼")
+        groups.append({"name": "🚀节点选择", "type": "Selector", "nodes": [{}]})
+        self.assertEqual(tui.default_group(groups), "🚀节点选择")
+
     def test_cycle(self):
         self.assertEqual(tui.cycle(tui.TABS, "日志", 1), "状态")
         self.assertEqual(tui.cycle(tui.TABS, "状态", -1), "日志")
@@ -119,6 +133,11 @@ class DisplayTest(unittest.TestCase):
         for key in "https://q?j":
             app.handle(key)
         self.assertEqual(app.fields[0], "https://q?j")
+        app.status = {"subscription_saved": False}
+        app.start, app.h, app.w = 3, 24, 80
+        with patch.object(app, "box"), patch.object(app, "put") as put:
+            app.form()
+            put.assert_any_call(5, 4, "https://q?j", end=75)
         app.handle("\x1b")
         self.assertEqual(app.fields[0], "")
         app.handle("\n")
