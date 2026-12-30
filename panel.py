@@ -538,6 +538,59 @@ def test_delays(names, timeout_ms=5000):
     return {"results": results}
 
 
+# ---------------------------------------------------------------- 共享操作
+def restart_core(mode=None):
+    mode = mode or (pid_mode(read_pid()) if pid_alive(read_pid()) else "normal")
+    stop_core()
+    return start_core(mode if mode in ("normal", "tun") else "normal")
+
+
+def update_subscription(url):
+    if url:
+        with open(SUB_FILE, "w", encoding="utf-8") as f:
+            f.write(url + "\n")
+        os.chmod(SUB_FILE, 0o600)
+    elif os.path.isfile(SUB_FILE):
+        with open(SUB_FILE, encoding="utf-8") as f:
+            url = f.read().strip()
+    if not url:
+        raise ValueError("请填写订阅链接")
+    result = apply_subscription(fetch_subscription(url))
+    if pid_alive(read_pid()):
+        restart_core(pid_mode(read_pid()) or "normal")
+        result["message"] += "，内核已自动重启生效"
+    return result
+
+
+def select_node(group, name):
+    if not group or not name:
+        raise ValueError("缺少 group/name")
+    controller_api("PUT", f"/proxies/{urllib.parse.quote(group, safe='')}",
+                   {"name": name})
+    return {"ok": True, "message": f"已切换 {group} -> {name}"}
+
+
+def set_mode(mode):
+    if mode not in ("rule", "global", "direct"):
+        raise ValueError("mode 只能是 rule/global/direct")
+    controller_api("PATCH", "/configs", {"mode": mode})
+    return {"ok": True, "message": f"运行模式已切换为 {mode}"}
+
+
+def clean_runtime():
+    stop_core()
+    removed = []
+    for name in ("config.yaml", "config-tun.yaml", "subscription.url",
+                 "clash.pid", "clash.log", "cache.db", "cache.db-shm",
+                 "cache.db-wal"):
+        p = os.path.join(BASE_DIR, name)
+        if os.path.isfile(p):
+            os.remove(p)
+            removed.append(name)
+    return {"ok": True, "message": "已清理运行文件（内核与 Geo 预置组件保留）",
+            "removed": removed}
+
+
 # ---------------------------------------------------------------- HTTP 层
 class Handler(BaseHTTPRequestHandler):
     server_version = "ClashPanel/1.0"
@@ -606,36 +659,16 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/stop":
                 return self._json(200, stop_core())
             if path == "/api/restart":
-                mode = body.get("mode") or (pid_mode(read_pid()) if pid_alive(read_pid()) else "normal")
-                stop_core()
-                return self._json(200, start_core(mode if mode in ("normal", "tun") else "normal"))
+                return self._json(200, restart_core(body.get("mode")))
             if path == "/api/subscription":
                 url = (body.get("url") or "").strip()
-                if url:
-                    with open(SUB_FILE, "w", encoding="utf-8") as f:
-                        f.write(url + "\n")
-                    os.chmod(SUB_FILE, 0o600)
-                elif os.path.isfile(SUB_FILE):
-                    url = open(SUB_FILE, encoding="utf-8").read().strip()
-                if not url:
-                    raise ValueError("请填写订阅链接")
-                result = apply_subscription(fetch_subscription(url))
-                if pid_alive(read_pid()):
-                    mode = pid_mode(read_pid())
-                    stop_core()
-                    start_core(mode if mode in ("normal", "tun") else "normal")
-                    result["message"] += "，内核已自动重启生效"
-                return self._json(200, result)
+                return self._json(200, update_subscription(url))
             if path == "/api/subscription/paste":
                 result = apply_subscription(body.get("content") or "")
                 return self._json(200, result)
             if path == "/api/nodes/select":
                 group, name = body.get("group"), body.get("name")
-                if not group or not name:
-                    raise ValueError("缺少 group/name")
-                controller_api("PUT", f"/proxies/{urllib.parse.quote(group, safe='')}",
-                               {"name": name})
-                return self._json(200, {"ok": True, "message": f"已切换 {group} -> {name}"})
+                return self._json(200, select_node(group, name))
             if path == "/api/nodes/test":
                 names = body.get("names") or []
                 if not names:
@@ -643,22 +676,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, test_delays(names, int(body.get("timeout") or 5000)))
             if path == "/api/mode":
                 mode = body.get("mode")
-                if mode not in ("rule", "global", "direct"):
-                    raise ValueError("mode 只能是 rule/global/direct")
-                controller_api("PATCH", "/configs", {"mode": mode})
-                return self._json(200, {"ok": True, "message": f"运行模式已切换为 {mode}"})
+                return self._json(200, set_mode(mode))
             if path == "/api/clean":
-                stop_core()
-                removed = []
-                for name in ("config.yaml", "config-tun.yaml", "subscription.url",
-                             "clash.pid", "clash.log", "cache.db", "cache.db-shm",
-                             "cache.db-wal"):
-                    p = os.path.join(BASE_DIR, name)
-                    if os.path.isfile(p):
-                        os.remove(p)
-                        removed.append(name)
-                return self._json(200, {"ok": True, "message": "已清理运行文件（内核与 Geo 预置组件保留）",
-                                        "removed": removed})
+                return self._json(200, clean_runtime())
             return self._json(404, {"ok": False, "error": "not found"})
         except Exception as e:
             return self._json(500, {"ok": False, "error": str(e)})

@@ -1,0 +1,84 @@
+import curses
+import queue
+import threading
+import tempfile
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+import tui
+
+
+class NavigationTest(unittest.TestCase):
+    def test_cycle(self):
+        self.assertEqual(tui.cycle(tui.TABS, "日志", 1), "状态")
+        self.assertEqual(tui.cycle(tui.TABS, "状态", -1), "日志")
+        self.assertEqual(tui.cycle(tuple(tui.MODES), "rule", -1), "direct")
+
+    def test_key_map(self):
+        for key, action in [(curses.KEY_BTAB, "backtab"), ("\t", "tab"),
+                            (curses.KEY_UP, "up"), ("k", "up"), ("j", "down"),
+                            ("\r", "enter"), ("\x7f", "erase"), ("\x1b", "esc")]:
+            self.assertEqual(tui.KEYS[key], action)
+
+    def test_filter(self):
+        nodes = [{"name": "HK 中转", "country": "香港"},
+                 {"name": "hk 直连", "country": "日本"}]
+        self.assertEqual(tui.filter_nodes(nodes, "hk", "香港"), nodes[:1])
+        self.assertEqual(tui.filter_nodes(nodes, "直连"), nodes[1:])
+        self.assertEqual(tui.filter_nodes(nodes, "US"), [])
+
+    def test_scroll_and_resize(self):
+        self.assertEqual(tui.viewport(5, 0, 10, 3), (5, 3))
+        self.assertEqual(tui.viewport(2, 4, 10, 3), (2, 2))
+        self.assertEqual(tui.viewport(20, 9, 10, 8), (9, 2))
+        self.assertEqual(tui.viewport(-1, 5, 0, 0), (0, 0))
+
+    def test_clip(self):
+        self.assertEqual(tui.clip("A中日", 4), "A中")
+        self.assertEqual(tui.clip("a\nb", 3), "a b")
+
+    @patch("panel.controller_api")
+    @patch("panel.core_status", return_value={"running": False})
+    def test_stopped(self, status, api):
+        self.assertEqual(tui.snapshot(), ({"running": False}, []))
+        api.assert_not_called()
+
+    @patch("panel.select_node")
+    @patch("panel.test_delays")
+    def test_fastest_across_batches(self, delays, select):
+        delays.side_effect = lambda names: {"results": [
+            {"name": n, "delay": int(n) or None} for n in names]}
+        events = queue.Queue()
+        tui.measure("组", list("098765431"), True, events, threading.Event())
+        select.assert_called_once_with("组", "1")
+        self.assertEqual(events.get_nowait()[1], "测速 8/9")
+        self.assertEqual(events.get_nowait()[1], "测速 9/9")
+
+    @patch("panel.controller_api")
+    def test_group_path(self, api):
+        tui.panel.select_node("a/b", "节点")
+        api.assert_called_once_with("PUT", "/proxies/a%2Fb", {"name": "节点"})
+
+    @patch("panel.restart_core")
+    @patch("panel.pid_mode", return_value="tun")
+    @patch("panel.pid_alive", return_value=True)
+    @patch("panel.apply_subscription", return_value={"message": "更新"})
+    @patch("panel.fetch_subscription", return_value="内容")
+    def test_saved_subscription_restarts_tun(self, fetch, apply, alive, mode, restart):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "subscription.url"
+            path.write_text("https://example.org/sub\n", encoding="utf-8")
+            with patch("panel.SUB_FILE", str(path)):
+                tui.panel.update_subscription("")
+        fetch.assert_called_once_with("https://example.org/sub")
+        apply.assert_called_once_with("内容")
+        restart.assert_called_once_with("tun")
+
+    @patch("panel.apply_subscription")
+    def test_offline_import(self, apply):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "订阅.yaml"
+            path.write_text("proxies: []", encoding="utf-8-sig")
+            tui.import_file(str(path))
+        apply.assert_called_once_with("proxies: []")
