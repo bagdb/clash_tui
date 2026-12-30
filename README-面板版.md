@@ -42,20 +42,13 @@
   唯一联网动作是你在面板里填订阅链接拉取订阅——连这一步也可以用粘贴导入绕过。
 - 详见 `vendor/VENDOR.md`（组件清单与维护者更新方法）。
 
-## 合并进原仓库需要改动的文件
+## 与命令行版的关系
 
-新增：`panel.py`、`setup.sh`、`start-panel.sh`、`vendor/geoip.metadb`、
-`vendor/geosite.dat`、`vendor/SHA256SUMS`、`vendor/VENDOR.md`、`tests/test_panel.py`。
-修改：`.gitignore` 追加下面几行（注意原 gitignore 忽略了根目录的
-`/geoip.metadb`、`/geosite.dat` 运行副本，不要误伤 `vendor/` 预置件）：
-
-```gitignore
-# Panel runtime
-/panel.token
-# Vendored offline components must stay tracked
-!/vendor/geoip.metadb
-!/vendor/geosite.dat
-```
+面板版已合并进本仓库：`panel.py`、`setup.sh`、`start-panel.sh`、
+`vendor/`（GeoIP/GeoSite 预置件 + `SHA256SUMS` + `VENDOR.md`）、
+`tests/test_panel.py` 均已入库，`.gitignore` 已忽略 `panel.token`
+并确保 `vendor/` 预置件不被根目录 Geo 运行副本的忽略规则误伤。
+总览与命令行用法见 [README.md](README.md)。
 
 原有 8 个脚本保留不动，作为无面板时的兜底；但注意原 `clean.sh` 会删除
 `mihomo-*.gz` 预置内核包，面板版清理不会——建议日常只用面板清理。
