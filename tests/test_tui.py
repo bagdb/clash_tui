@@ -147,3 +147,75 @@ class DisplayTest(unittest.TestCase):
         for key in "/tmp/file\n":
             app.handle(key)
         submit.assert_called_with(tui.import_file, "/tmp/file")
+
+
+class PopupTest(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+        with patch("tui.palette", return_value={}), patch("panel.core_status", return_value={}):
+            self.app = tui.App(None, Mock())
+
+    def test_wrap_cells(self):
+        self.assertEqual(tui.wrap_cells("a中文b\n\n1234", 3),
+                         ["a中", "文b", "", "123", "4"])
+        self.assertEqual(tui.wrap_cells("中文", 0), [])
+
+    def test_cleanup(self):
+        app = self.app
+        app.index = tui.ACTIONS.index("清理运行文件")
+        for key in ("q", "\t", curses.KEY_UP, "Y"):
+            app.handle("\n")
+            self.assertEqual(app.dialog, "确认")
+            self.assertFalse(app.handle(key))
+            self.assertEqual(app.dialog, "")
+            self.assertEqual((app.tab, app.index), ("状态", 5))
+            app.pool.submit.assert_not_called()
+        app.handle("\n")
+        app.handle("y")
+        app.pool.submit.assert_called_once_with(tui.panel.clean_runtime)
+        self.assertEqual(app.dialog, "")
+
+    def test_failed_submission(self):
+        app = self.app
+        app.tab, app.index = "订阅", 1
+        app.fields[1] = "/tmp/file"
+        app.handle("\n")
+        app.job.result.side_effect = ValueError("文件无效")
+        app.poll()
+        self.assertIn("文件无效", app.failure)
+        app.handle("\t")
+        self.assertFalse(app.failure)
+        self.assertEqual((app.tab, app.index, app.fields[1]), ("订阅", 1, "/tmp/file"))
+
+    def test_failure_during_search(self):
+        app = self.app
+        app.tab, app.dialog, app.value = "节点", "搜索", "香港"
+        for key in ("q", curses.KEY_DOWN, "\n", "x"):
+            app.notify("测速完成，无可用结果")
+            self.assertTrue(app.failure)
+            self.assertFalse(app.handle(key))
+            self.assertFalse(app.failure)
+            self.assertEqual((app.dialog, app.value), ("搜索", "香港"))
+        for msg in ("处理中…", "已启动"):
+            app.notify(msg)
+            self.assertEqual(app.message, msg)
+            self.assertFalse(app.failure)
+
+    def test_small_failure_popup(self):
+        app = self.app
+        app.h, app.w = 6, 21
+        app.notify("错误" * 20)
+        body = []
+        with patch.object(app, "box") as box, patch.object(app, "put") as put:
+            for page in range(3):
+                with patch("tui.time.monotonic", return_value=app.popup_start + page*5 + 1):
+                    app.popup()
+                self.assertEqual(box.call_args.kwargs["color"], "red")
+                for call in put.call_args_list:
+                    y, x, text = call.args[:3]
+                    self.assertLess(y, app.h)
+                    self.assertLess(x + tui.cells(text), app.w)
+                    if y in (1, 2):
+                        body.append(text)
+                put.reset_mock()
+        self.assertEqual("".join(body), app.failure)

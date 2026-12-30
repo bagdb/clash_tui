@@ -23,6 +23,7 @@ HELP = (
     ("↑↓  k/j", "移动或选择输入框"),
     ("PgUp/PgDn  g/G", "翻页、跳首尾（列表）"),
     ("Enter  r", "确认、刷新（日志跳末尾）"),
+    ("弹窗", "清理按 y 确认，失败按任意键关闭"),
     ("?  q", "关闭帮助、退出"),
     ("← → / Enter", "状态 · 切换运行模式"),
     ("[ ]  ← →", "节点 · 切换组、地区"),
@@ -154,6 +155,27 @@ def cells(text):
     return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
 
 
+def wrap_cells(text, width):
+    if width < 1:
+        return []
+    lines = []
+    for paragraph in text.replace("\r\n", "\n").split("\n"):
+        row, used = [], 0
+        for char in paragraph:
+            if not char.isprintable():
+                char = " "
+            size = cells(char)
+            if size > width:
+                char, size = "?", 1
+            if used + size > width:
+                lines.append("".join(row))
+                row, used = [], 0
+            row.append(char)
+            used += size
+        lines.append("".join(row))
+    return lines
+
+
 def input_tail(value, width):
     return clip(reversed(value), width)[::-1]
 
@@ -256,6 +278,8 @@ class App:
         self.status = panel.core_status()
         self.groups = []
         self.group = self.query = self.message = ""
+        self.failure = self.refresh_error = ""
+        self.submitted_field = None
         self.region = "全部"
         self.rows, self.logs = [], []
         self.delays = {}
@@ -281,6 +305,14 @@ class App:
             self.region = "全部"
         self.rows = filter_nodes(nodes, self.query, self.region)
 
+    def notify(self, message):
+        if message_level(message) == "red":
+            self.failure = "\n".join(filter(None, (self.failure, message)))
+            self.popup_start = time.monotonic()
+            self.message = ""
+        else:
+            self.message = message
+
     def submit(self, func, *args):
         self.job = self.pool.submit(func, *args)
         self.message = "处理中…"
@@ -305,27 +337,40 @@ class App:
                     self.results[name] = site_result(reason=str(error))
         if self.refresh and self.refresh.done():
             try:
-                self.status, self.groups = self.refresh.result()
+                self.status, groups = self.refresh.result()
+                if self.status.get("error"):
+                    raise RuntimeError(self.status["error"])
+                self.refresh_error = ""
+                self.groups = groups
                 if not any(g["name"] == self.group for g in self.groups):
                     self.group = default_group(self.groups)
                 self.refilter()
             except Exception as error:
-                self.message = f"失败：{error}"
+                reason = f"刷新失败：{error}"
+                if reason != self.refresh_error:
+                    self.notify(reason)
+                self.refresh_error = reason
             self.refresh = None
             self.due = time.monotonic() + 5
         finished = self.job and self.job.done()
         while not self.events.empty():
-            batch, self.message = self.events.get_nowait()
+            batch, progress = self.events.get_nowait()
+            self.notify(progress)
             self.delays.update((n["name"], n["delay"]) for n in batch)
         if finished:
             try:
                 result = self.job.result()
-                self.message = result["message"]
+                self.notify(result["message"])
+                if self.submitted_field and message_level(result["message"]) != "red":
+                    i, value = self.submitted_field
+                    if self.fields[i] == value:
+                        self.fields[i] = ""
                 if result.get("ports_saved"):
                     self.reset_ports()
                     self.status["port"] = panel.MIXED_PORT
             except Exception as error:
-                self.message = f"失败：{error}"
+                self.notify(f"失败：{error}")
+            self.submitted_field = None
             self.job = None
             self.due = 0
         if not self.job and not self.refresh and time.monotonic() >= self.due:
@@ -345,10 +390,10 @@ class App:
             return x + cells(part)
         return x
 
-    def box(self, y, x, h, w, title="", focus=False, clear=False):
+    def box(self, y, x, h, w, title="", focus=False, clear=False, color=None):
         if w < 2 or h < 2:
             return
-        color = "cyan" if focus else "dim"
+        color = color or ("cyan" if focus else "dim")
         for offset, corners in ((0, "╭╮"), (h-1, "╰╯")):
             self.put(y+offset, x, corners[0] + "─"*(w-2) + corners[1], color)
         for row in range(y+1, y+h-1):
@@ -473,6 +518,32 @@ class App:
             self.put(y+1+i, x+2, key, "yellow", BOLD, x+w-1)
             self.put(y+1+i, x+19, desc, end=x+w-1)
 
+    def popup(self):
+        if self.failure:
+            title, color = "操作失败", "red"
+            body, hint = self.failure, "按任意键关闭"
+        else:
+            title, color = "确认清理", "cyan"
+            body = "将停止内核并删除配置、订阅、缓存和日志，保留内核与 Geo 数据。"
+            hint = "y 确认清理 / 其他键取消"
+        w = min(68, self.w-1)
+        width = max(2, w-4)
+        lines = wrap_cells(body, width)
+        if cells(hint) > width:
+            hint = "任意键关闭" if self.failure else "y确认 其余取消"
+        h = min(self.h, len(lines)+5)
+        x, y = (self.w-1-w)//2, (self.h-h)//2
+        capacity = max(1, h-4)
+        pages = (len(lines)+capacity-1)//capacity
+        page = int((time.monotonic()-self.popup_start)//5) % pages
+        if pages > 1:
+            title += f" {page+1}/{pages}"
+        self.box(y, x, h, w, title, clear=True, color=color)
+        for i, line in enumerate(lines[page*capacity:(page+1)*capacity]):
+            self.put(y+1+i, x+2, line, end=x+w-1)
+        if h >= 4:
+            self.put(y+h-2, x+2, hint, color, BOLD, x+w-1)
+
     def draw(self):
         self.h, self.w = self.screen.getmaxyx()
         self.start = 3 if self.h >= 14 else 2
@@ -487,12 +558,9 @@ class App:
             self.form()
         else:
             self.listing(items, mode)
-        msg = self.message or self.status.get("error", "")
-        self.put(self.h-2, 1, msg, message_level(msg) if self.message else "red", BOLD)
+        self.put(self.h-2, 1, self.message, message_level(self.message), BOLD)
         hint = "Tab/Shift-Tab 切页 ↑↓/jk 移动 Enter 确认 r 刷新 ? 帮助 q 退出"
-        if self.dialog == "确认":
-            hint = "y 停止内核并删除配置、订阅、缓存和日志？其他键取消"
-        elif self.dialog == "搜索" or self.tab == "订阅":
+        if self.dialog == "搜索" or self.tab == "订阅":
             hint = "Enter 提交 Esc 取消 Backspace 删除"
             if self.tab == "订阅":
                 if not self.dialog:
@@ -508,7 +576,10 @@ class App:
         x = 1
         for i, token in enumerate(hint.split()):
             x = self.put(self.h-1, x, token+" ", "dim" if i%2 else "cyan", 0 if i%2 else BOLD)
-        if self.dialog == "帮助":
+        if self.failure or self.dialog == "确认":
+            self.cursor = None
+            self.popup()
+        elif self.dialog == "帮助":
             self.cursor = None
             self.help_panel()
         elif self.dialog == "搜索":
@@ -547,6 +618,7 @@ class App:
             elif key == "enter":
                 if i == 5:
                     self.dialog = "确认"
+                    self.popup_start = time.monotonic()
                 elif i < 2:
                     self.submit(panel.start_core, ("normal", "tun")[i])
                 else:
@@ -569,7 +641,8 @@ class App:
         elif key == "enter" and (self.dialog or self.fields[i]):
             if not self.job:
                 self.submit((panel.update_subscription, import_file)[i], self.fields[i].strip())
-                self.fields[i] = self.dialog = ""
+                self.submitted_field = (i, self.fields[i])
+                self.dialog = ""
         elif key in ("enter", "erase") or isinstance(raw, str) and raw.isprintable():
             self.dialog = "编辑"
             self.fields[i] = edit_text(self.fields[i], raw)
@@ -593,6 +666,9 @@ class App:
     def handle(self, raw):
         key = KEYS.get(raw, raw)
         if raw == curses.KEY_RESIZE:
+            return
+        if self.failure:
+            self.failure = ""
             return
         if self.dialog == "帮助":
             self.dialog = ""
@@ -622,6 +698,7 @@ class App:
         elif self.tab == "测试" and key in ("enter", "t", "r"):
             self.test_sites([SITES[self.index]] if key == "enter" else SITES)
         elif key == "r":
+            self.refresh_error = ""
             self.due = 0
             self.delays.clear()
             if self.tab == "日志":
