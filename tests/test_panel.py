@@ -106,7 +106,8 @@ class CountryTest(unittest.TestCase):
 
 class StatusTest(unittest.TestCase):
     def test_status_shape(self):
-        status = panel.core_status()
+        with patch.object(panel, "port_open", return_value=False):
+            status = panel.core_status()
         for key in ("running", "core_installed", "config_exists", "geoip_ready"):
             self.assertIn(key, status)
 

@@ -4,12 +4,15 @@ import queue
 import threading
 import time
 import unicodedata
+import urllib.request
+from http.client import HTTPException
+from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import panel
 
-TABS = ("状态", "节点", "订阅", "日志")
+TABS = ("状态", "节点", "订阅", "测试", "日志")
 MODES = {"rule": "规则", "global": "全局", "direct": "直连"}
 ACTIONS = ("启动普通代理", "启动 TUN（需 root）", "重启", "停止", "运行模式", "清理运行文件")
 SUBS = ("订阅链接", "本地文件路径")
@@ -24,6 +27,7 @@ HELP = (
     ("/", "节点 · 搜索，留空清除"),
     ("t / f", "测速筛选结果 / 切到最快节点"),
     ("输入或 Enter", "订阅 · 编辑当前框"),
+    ("Enter  t/r", "测试 · 单站 / 全部站点"),
     ("退格  Enter  Esc", "删除、提交、取消"),
 )
 BOLD, DIM, REV = curses.A_BOLD, curses.A_DIM, curses.A_REVERSE
@@ -62,6 +66,64 @@ def delay_level(ms, tested=False):
     if not ms or ms < 0 or ms > 400:
         return "red"
     return "green" if ms < 150 else "yellow"
+
+
+SITES = (
+    ("Apple", "https://www.apple.com"),
+    ("GitHub", "https://github.com"),
+    ("Google", "https://www.google.com"),
+    ("YouTube", "https://www.youtube.com"),
+    ("ChatGPT", "https://chatgpt.com"),
+    ("Claude", "https://claude.ai"),
+    ("Gemini", "https://gemini.google.com"),
+    ("OpenAI API", "https://api.openai.com"),
+    ("Anthropic API", "https://api.anthropic.com"),
+    ("X", "https://x.com"),
+)
+
+
+def site_class(code):
+    if code is None:
+        return "fail"
+    return "blocked" if code in (401, 403, 429, 451) else "ok"
+
+
+def site_result(code=None, ms=None, reason=""):
+    kind = site_class(code)
+    if kind == "fail":
+        return f"失败：{reason}", "red"
+    note = " 可达但受限" if kind == "blocked" else (" 可达" if code >= 400 else "")
+    return f"{ms} ms HTTP {code}{note}", delay_level(ms)
+
+
+class LocalProxy(urllib.request.ProxyHandler):
+    def proxy_open(self, req, proxy, scheme):
+        # 始终通过本机代理建立 HTTPS 隧道，忽略环境中的 NO_PROXY。
+        req.set_proxy(urlsplit(proxy).netloc, "http")
+
+
+class FirstResponse(urllib.request.HTTPErrorProcessor):
+    def https_response(self, request, response):
+        # 保留首个状态码，包括重定向和 HTTP 错误。
+        return response
+
+
+def probe_site(url):
+    proxy = f"http://127.0.0.1:{panel.MIXED_PORT}"
+    opener = urllib.request.build_opener(LocalProxy({"https": proxy}), FirstResponse())
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Clash Core TUI)"})
+    start = time.monotonic()
+    try:
+        with opener.open(request, timeout=8) as response:
+            ms = max(1, round((time.monotonic() - start) * 1000))
+            return site_result(response.status, ms)
+    except (OSError, HTTPException) as error:
+        cause = getattr(error, "reason", error)
+        if isinstance(cause, TimeoutError):
+            return site_result(reason="超时")
+        if isinstance(cause, ConnectionRefusedError):
+            return site_result(reason="代理拒绝连接")
+        return site_result(reason=str(cause) or "连接异常")
 
 
 def message_level(message):
@@ -182,7 +244,10 @@ def measure(group, names, fastest, events, cancel):
 
 
 class App:
-    def __init__(self, screen, pool):
+    def __init__(self, screen, pool, probes=None):
+        self.probes = probes
+        self.pending = {}
+        self.results = {}
         self.screen, self.pool = screen, pool
         self.tab = TABS[0]
         self.status = panel.core_status()
@@ -212,7 +277,24 @@ class App:
         self.job = self.pool.submit(func, *args)
         self.message = "处理中…"
 
+    def test_sites(self, sites):
+        for name, url in sites:
+            if name in self.pending:
+                continue
+            if not self.status.get("running"):
+                self.results[name] = site_result(reason="内核未运行")
+                continue
+            self.results[name] = ("测试中…", "cyan")
+            self.pending[name] = self.probes.submit(probe_site, url)
+
     def poll(self):
+        for name, future in list(self.pending.items()):
+            if future.done():
+                del self.pending[name]
+                try:
+                    self.results[name] = future.result()
+                except Exception as error:
+                    self.results[name] = site_result(reason=str(error))
         if self.refresh and self.refresh.done():
             try:
                 self.status, self.groups = self.refresh.result()
@@ -238,7 +320,7 @@ class App:
             self.refresh = self.pool.submit(snapshot)
 
     def items(self):
-        return {"状态": ACTIONS, "订阅": SUBS, "节点": self.rows, "日志": self.logs}[self.tab]
+        return {"状态": ACTIONS, "订阅": SUBS, "节点": self.rows, "测试": SITES, "日志": self.logs}[self.tab]
 
     def put(self, y, x, line, color="normal", attr=0, end=None, selected=False):
         limit = min(self.w - 1, end if end is not None else self.w)
@@ -312,6 +394,9 @@ class App:
             width = max(2, (self.w-30)//3)
             info = (f"组 {clip(self.group, width) or '—'}  地区 {clip(self.region, width)}"
                     f"  搜索 {self.query or '—'}")
+        elif self.tab == "测试":
+            info = (f"本机代理 127.0.0.1:{panel.MIXED_PORT}" if self.status.get("running")
+                    else "内核未运行，请先在状态页启动内核")
         elif self.tab == "日志":
             info = "日志   r 刷新至末尾"
         title = f"{self.index+bool(n)}/{n}  {info}"
@@ -347,6 +432,12 @@ class App:
                 write(4, clip(row["country"], 8))
                 write(13, clip(delay, 9), level)
                 write(23, name, "green" if current else "normal", BOLD if current else 0)
+            elif self.tab == "测试":
+                name, url = row
+                result, color = self.results.get(name, ("未测", "dim"))
+                write(2, name)
+                write(17, urlsplit(url).netloc, "dim")
+                write(36, result, color)
             else:
                 if self.tab == "状态" and i == 4:
                     row += "  ‹ " + mode + " ›"
@@ -388,6 +479,8 @@ class App:
                     hint += " ↑↓ 换框"
         elif self.tab == "节点":
             hint = "/ 搜索 [] 切组 ←→ 地区 t 测速 f 最快 g/G 首尾 Tab 切页 ? 帮助 q 退出"
+        elif self.tab == "测试":
+            hint = "↑↓ 选择 Enter 测单站 t/r 测全部 Tab 切页 ? 帮助 q 退出"
         x = 1
         for i, token in enumerate(hint.split()):
             x = self.put(self.h-1, x, token+" ", "dim" if i%2 else "cyan", 0 if i%2 else BOLD)
@@ -483,6 +576,8 @@ class App:
             self.index = self.top = 0
             if self.tab == "日志":
                 self.read_log()
+        elif self.tab == "测试" and key in ("enter", "t", "r"):
+            self.test_sites([SITES[self.index]] if key == "enter" else SITES)
         elif key == "r":
             self.due = 0
             self.delays.clear()
@@ -529,8 +624,8 @@ class App:
 
 
 def main(screen):
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        App(screen, pool).run()
+    with ThreadPoolExecutor(max_workers=1) as pool, ThreadPoolExecutor(max_workers=len(SITES)) as probes:
+        App(screen, pool, probes).run()
 
 
 if __name__ == "__main__":
