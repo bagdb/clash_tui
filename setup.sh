@@ -29,12 +29,20 @@ fail() { echo "✗ $*" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || fail "未找到 python3（面板与配置处理需要它，系统自带即可，无需 pip 装包）"
 command -v gzip >/dev/null 2>&1 || fail "未找到 gzip（解压预置内核需要它）"
 
+# 与面板共用端口解析，校验失败时不生成运行文件。
+ports="$(python3 -c 'import panel; print(panel.MIXED_PORT, panel.CONTROLLER_PORT)')"
+read -r CLASH_MIXED_PORT CLASH_CONTROLLER_PORT <<< "$ports"
+export CLASH_MIXED_PORT CLASH_CONTROLLER_PORT
+mkdir -p -- "${CLASH_DIR:-.}"
+cd -- "${CLASH_DIR:-.}"
+export CLASH_DIR="$PWD"
+
 # ---- 1. 内核：只解压本地预置压缩包 ----
 if [[ -x ./clash ]]; then
   echo "✓ 内核已存在: ./clash（跳过解压）"
 else
   shopt -s nullglob
-  archives=(./mihomo-linux-*.gz ./vendor/mihomo-linux-*.gz)
+  archives=("$PROJECT_DIR"/mihomo-linux-*.gz "$PROJECT_DIR"/vendor/mihomo-linux-*.gz)
   shopt -u nullglob
   # 排除 compatible 变体，优先非 compatible
   core_archive=""
@@ -59,15 +67,15 @@ fi
 for geo in geoip.metadb geosite.dat; do
   if [[ -s "./$geo" ]]; then
     echo "✓ $geo 已就位"
-  elif [[ -s "./vendor/$geo" ]]; then
-    cp "./vendor/$geo" "./$geo"
+  elif [[ -s "$PROJECT_DIR/vendor/$geo" ]]; then
+    cp "$PROJECT_DIR/vendor/$geo" "./$geo"
     echo "✓ $geo 已从 vendor/ 预置组件复制"
   else
     fail "缺少预置组件 vendor/$geo。交付包不完整，请补齐 vendor/ 后重试（不会联网下载）。"
   fi
 done
-if [[ -f ./vendor/SHA256SUMS ]] && command -v sha256sum >/dev/null 2>&1; then
-  (cd vendor && sha256sum -c SHA256SUMS >/dev/null) \
+if [[ -f "$PROJECT_DIR/vendor/SHA256SUMS" ]] && command -v sha256sum >/dev/null 2>&1; then
+  (cd "$PROJECT_DIR/vendor" && sha256sum -c SHA256SUMS >/dev/null) \
     && echo "✓ vendor/ 组件 SHA256 校验通过" \
     || fail "vendor/ 组件 SHA256 校验失败，文件可能损坏或被替换"
 fi
@@ -81,13 +89,13 @@ fi
 
 # ---- 4. 默认配置（无订阅时也能先启动面板/内核，之后在面板里填订阅）----
 if [[ ! -s ./config.yaml ]]; then
-  cat > ./config.yaml <<'YAML'
-mixed-port: 7890
+  cat > ./config.yaml <<YAML
+mixed-port: $CLASH_MIXED_PORT
 allow-lan: false
 bind-address: 127.0.0.1
 mode: rule
 log-level: info
-external-controller: 127.0.0.1:9090
+external-controller: 127.0.0.1:$CLASH_CONTROLLER_PORT
 proxies: []
 proxy-groups:
   - name: "🚀 节点选择"
@@ -127,7 +135,9 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=$PROJECT_DIR
-Environment=CLASH_DIR=$PROJECT_DIR
+Environment="CLASH_DIR=$CLASH_DIR"
+Environment=CLASH_MIXED_PORT=$CLASH_MIXED_PORT
+Environment=CLASH_CONTROLLER_PORT=$CLASH_CONTROLLER_PORT
 ExecStart=$(command -v python3) $PROJECT_DIR/panel.py
 Restart=on-failure
 RestartSec=3
@@ -143,11 +153,12 @@ fi
 TOKEN="$(cat ./panel.token)"
 echo
 echo "安装完成（全程离线，未访问任何下载站点）。"
-echo "启动面板:  ./start-panel.sh"
+echo "目标代理端口: $CLASH_MIXED_PORT，控制接口: 127.0.0.1:$CLASH_CONTROLLER_PORT（已有配置不会覆盖）"
+printf '启动面板: CLASH_DIR=%q CLASH_MIXED_PORT=%s CLASH_CONTROLLER_PORT=%s ./start-panel.sh\n' "$CLASH_DIR" "$CLASH_MIXED_PORT" "$CLASH_CONTROLLER_PORT"
 echo "面板地址:  http://127.0.0.1:9097/?token=$TOKEN"
 echo "之后所有操作（启停/订阅/选节点/测速/TUN/日志）都在面板里点按钮完成。"
 echo "远程访问建议走 SSH 隧道: ssh -L 9097:127.0.0.1:9097 <服务器>，不要把面板裸露到公网。"
 
 if [[ "$START_PANEL" -eq 1 ]]; then
-  exec ./start-panel.sh
+  exec "$PROJECT_DIR/start-panel.sh"
 fi

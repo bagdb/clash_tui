@@ -2,13 +2,44 @@
 """面板离线逻辑测试：python3 -m unittest discover -s tests -v"""
 import base64
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ.setdefault("CLASH_DIR", tempfile.mkdtemp(prefix="clash-panel-test-"))
 import panel  # noqa: E402
+
+
+class PortTest(unittest.TestCase):
+    def test_port_range(self):
+        for value in ("1", "65535", "017890", "", "0", "-1", "65536", "1.5", "abc"):
+            with self.subTest(value=value), patch.dict(os.environ, CLASH_MIXED_PORT=value):
+                if value in ("1", "65535", "017890"):
+                    self.assertEqual(panel.env_port("CLASH_MIXED_PORT", 7890), int(value))
+                else:
+                    with self.assertRaisesRegex(SystemExit, "CLASH_MIXED_PORT"):
+                        panel.env_port("CLASH_MIXED_PORT", 7890)
+
+    def test_startup_and_finalize(self):
+        for mixed, controller in ((7890, 9090), (17890, 19090)):
+            env = os.environ.copy()
+            for key in ("CLASH_MIXED_PORT", "CLASH_CONTROLLER_PORT"):
+                env.pop(key, None)
+            if mixed != 7890:
+                env.update(CLASH_MIXED_PORT=str(mixed), CLASH_CONTROLLER_PORT=str(controller))
+            output = subprocess.check_output([sys.executable, "-c", r"""
+import panel
+for tun in (False, True):
+    print(panel.finalize_yaml("mixed-port: 1234\nexternal-controller: localhost:5678\n", tun))
+print(panel.CONTROLLER)
+"""], cwd=os.path.dirname(panel.__file__), env=env, text=True)
+            self.assertEqual(output.splitlines().count(f"mixed-port: {mixed}"), 2)
+            self.assertEqual(output.splitlines().count(
+                f"external-controller: 127.0.0.1:{controller}"), 2)
+            self.assertIn(f"http://127.0.0.1:{controller}", output)
 
 
 class SubscriptionTest(unittest.TestCase):
@@ -23,7 +54,7 @@ class SubscriptionTest(unittest.TestCase):
         yaml = panel.normalize_subscription(links)
         for name in ("日本东京01", "美国01", "新加坡01", "香港01"):
             self.assertIn(name, yaml)
-        self.assertIn("mixed-port: 7890", yaml)
+        self.assertIn(f"mixed-port: {panel.MIXED_PORT}", yaml)
         self.assertIn("GEOIP,CN,DIRECT", yaml)
 
     def test_base64_subscription(self):
@@ -36,8 +67,8 @@ class SubscriptionTest(unittest.TestCase):
                "proxy-groups: []\nrules:\n  - MATCH,DIRECT\n")
         normal = panel.finalize_yaml(panel.normalize_subscription(src), tun=False)
         tun = panel.finalize_yaml(panel.normalize_subscription(src), tun=True)
-        self.assertIn("mixed-port: 7890", normal)
-        self.assertIn("external-controller: 127.0.0.1:9090", normal)
+        self.assertIn(f"mixed-port: {panel.MIXED_PORT}", normal)
+        self.assertIn(f"external-controller: {panel.CONTROLLER_ADDR}", normal)
         self.assertNotIn("tun:", normal)
         self.assertIn("tun:\n  enable: true", tun)
 

@@ -38,8 +38,20 @@ PID_FILE = os.path.join(BASE_DIR, "clash.pid")
 LOG_FILE = os.path.join(BASE_DIR, "clash.log")
 SUB_FILE = os.path.join(BASE_DIR, "subscription.url")
 TOKEN_FILE = os.path.join(BASE_DIR, "panel.token")
-CONTROLLER = "http://127.0.0.1:9090"
-MIXED_PORT = 7890
+
+
+def env_port(name, default):
+    value = os.environ.get(name, str(default))
+    digits = value.lstrip("0")
+    if not re.fullmatch(r"[0-9]{1,5}", digits) or int(digits) > 65535:
+        raise SystemExit(f"{name} 必须是 1–65535 的十进制整数")
+    return int(digits)
+
+
+MIXED_PORT = env_port("CLASH_MIXED_PORT", 7890)
+CONTROLLER_PORT = env_port("CLASH_CONTROLLER_PORT", 9090)
+CONTROLLER_ADDR = f"127.0.0.1:{CONTROLLER_PORT}"
+CONTROLLER = "http://" + CONTROLLER_ADDR
 TEST_URL = "http://www.gstatic.com/generate_204"
 
 
@@ -103,7 +115,7 @@ def core_status():
         "geoip_ready": os.path.isfile(os.path.join(BASE_DIR, "geoip.metadb")),
         "geosite_ready": os.path.isfile(os.path.join(BASE_DIR, "geosite.dat")),
         "proxy_listening": port_open(MIXED_PORT),
-        "controller_listening": port_open(9090),
+        "controller_listening": port_open(CONTROLLER_PORT),
         "is_root": hasattr(os, "geteuid") and os.geteuid() == 0,
         "base_dir": BASE_DIR,
     }
@@ -216,7 +228,7 @@ def finalize_yaml(text, tun):
     """保证面板能接管：统一混合端口与控制接口；按模式开关 TUN。"""
     text = strip_top_block(text, "tun")
     text = set_top_scalar(text, "mixed-port", str(MIXED_PORT))
-    text = set_top_scalar(text, "external-controller", "127.0.0.1:9090")
+    text = set_top_scalar(text, "external-controller", CONTROLLER_ADDR)
     text = set_top_scalar(text, "allow-lan", "false")
     if tun:
         text = text.rstrip() + "\n" + TUN_BLOCK
@@ -381,7 +393,7 @@ def build_config_from_nodes(proxies):
     names = [p["name"] for p in proxies]
     config = {
         "mixed-port": MIXED_PORT, "allow-lan": False, "bind-address": "127.0.0.1",
-        "mode": "rule", "log-level": "info", "external-controller": "127.0.0.1:9090",
+        "mode": "rule", "log-level": "info", "external-controller": CONTROLLER_ADDR,
         "unified-delay": True, "tcp-concurrent": True,
         "dns": {"enable": True, "ipv6": False,
                 "default-nameserver": ["223.5.5.5", "119.29.29.29"],
@@ -718,7 +730,7 @@ padding:10px 18px;border-radius:10px;display:none;max-width:90vw;box-shadow:0 4p
 <span class="muted">运行模式：</span>
 <select id="runmode" onchange="act('/api/mode',{mode:this.value})">
 <option value="rule">规则</option><option value="global">全局</option><option value="direct">直连</option></select>
-</div><p class="muted">本机代理地址 http://127.0.0.1:7890（HTTP/SOCKS 混合端口）</p></div>
+</div><p class="muted">本机代理地址 http://127.0.0.1:__MIXED_PORT__（HTTP/SOCKS 混合端口）</p></div>
 
 <div class="card"><b>订阅</b>
 <div class="row" style="margin-top:10px">
@@ -805,7 +817,7 @@ document.getElementById('logs').textContent=d.logs||'（暂无日志）';}
 catch(e){msg('日志失败：'+e.message);}}
 refresh();loadLogs();setInterval(refresh,15000);
 </script></body></html>
-"""
+""".replace("__MIXED_PORT__", str(MIXED_PORT))
 
 
 def main():

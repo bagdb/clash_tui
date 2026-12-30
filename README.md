@@ -9,6 +9,21 @@
 
 安装使用预置的 Linux amd64 内核和 Geo 数据，离线生成默认直连配置。首次进入后按两次 Tab 到「订阅」，按 Enter 输入链接并提交，或选择从文件导入。返回「状态」启动普通代理。如需 TUN，请用 `sudo ./tui.sh`。混合代理端口默认为 `7890`，控制接口为 `127.0.0.1:9090`。
 
+## 端口配置
+
+多用户共用一台主机时，每人使用独立的项目目录，并选择一组未被占用的端口。例如：
+
+```bash
+CLASH_MIXED_PORT=17890 CLASH_CONTROLLER_PORT=19090 ./setup.sh && \
+CLASH_MIXED_PORT=17890 CLASH_CONTROLLER_PORT=19090 ./tui.sh
+```
+
+`CLASH_MIXED_PORT` 设置 HTTP/SOCKS 混合端口（默认 7890），`CLASH_CONTROLLER_PORT` 设置本机控制接口端口（默认 9090）。两者均须为 1–65535 的十进制整数，空值或非法值会导致安装或启动报错退出。
+
+**安装和每次启动必须使用同一组端口**，包括启动 `./start-panel.sh`。使用 sudo 时将变量赋值写在 sudo 后面。网页面板自身的监听端口由 `PANEL_PORT` 单独控制，多人同时使用网页面板时也要错开。
+
+改端口前先停止内核。已有的 `config.yaml` 和 `config-tun.yaml` 不会随环境变量自动修改，重复安装也会保留它们。用新端口启动面板后更新订阅或重新导入即可重写两份配置。若要恢复默认直连配置，先将这两个文件移走备份，再用新端口重新运行 `./setup.sh`。使用 systemd 时还需用新端口重新运行 `./setup.sh --systemd` 并重启 `clash-panel.service`。
+
 ## 快捷键
 
 | 页面 | 按键 | 操作 |
