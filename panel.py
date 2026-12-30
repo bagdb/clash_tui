@@ -24,7 +24,9 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,18 +42,54 @@ SUB_FILE = os.path.join(BASE_DIR, "subscription.url")
 TOKEN_FILE = os.path.join(BASE_DIR, "panel.token")
 
 
-def env_port(name, default):
-    value = os.environ.get(name, str(default))
-    digits = value.lstrip("0")
+PORTS_FILE = os.path.join(BASE_DIR, "ports.json")
+PORT_ENV = ("CLASH_MIXED_PORT", "CLASH_CONTROLLER_PORT")
+
+
+def parse_port(value, name):
+    digits = str(value).lstrip("0")
     if not re.fullmatch(r"[0-9]{1,5}", digits) or int(digits) > 65535:
-        raise SystemExit(f"{name} 必须是 1–65535 的十进制整数")
+        raise ValueError(f"{name} 必须是 1–65535 的十进制整数")
     return int(digits)
 
 
-MIXED_PORT = env_port("CLASH_MIXED_PORT", 7890)
-CONTROLLER_PORT = env_port("CLASH_CONTROLLER_PORT", 9090)
-CONTROLLER_ADDR = f"127.0.0.1:{CONTROLLER_PORT}"
-CONTROLLER = "http://" + CONTROLLER_ADDR
+def env_port(name, default):
+    try:
+        return parse_port(os.environ.get(name, default), name)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+
+
+def effective_ports(mixed, controller):
+    ports = env_port(PORT_ENV[0], mixed), env_port(PORT_ENV[1], controller)
+    if ports[0] == ports[1]:
+        raise ValueError("混合代理端口与控制端口不能相同，请检查环境变量和设置")
+    return ports
+
+
+def load_ports():
+    try:
+        saved = json.loads(Path(PORTS_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        saved = {}
+    except ValueError as error:
+        raise SystemExit(f"ports.json 格式错误：{error}") from error
+    if not isinstance(saved, dict):
+        raise SystemExit("ports.json 必须是 JSON 对象")
+    try:
+        return effective_ports(saved.get("mixed", 7890), saved.get("controller", 9090))
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+
+
+def use_ports(mixed, controller):
+    global MIXED_PORT, CONTROLLER_PORT, CONTROLLER_ADDR, CONTROLLER
+    MIXED_PORT, CONTROLLER_PORT = mixed, controller
+    CONTROLLER_ADDR = f"127.0.0.1:{controller}"
+    CONTROLLER = "http://" + CONTROLLER_ADDR
+
+
+use_ports(*load_ports())
 TEST_URL = "http://www.gstatic.com/generate_204"
 
 
@@ -147,6 +185,13 @@ def start_core(mode="normal"):
         raise RuntimeError("配置文件不存在：请先在面板里填写订阅并更新，或运行 ./setup.sh 生成默认配置")
     if mode == "tun" and not (hasattr(os, "geteuid") and os.geteuid() == 0):
         raise RuntimeError("TUN 模式需要 root：请用 sudo 启动面板，或改用普通模式")
+    # 环境变量可能在保存设置后被添加或移除。
+    if os.path.isfile(PORTS_FILE):
+        path = Path(config)
+        before = path.read_bytes()
+        after = port_config(before, MIXED_PORT, CONTROLLER_PORT)
+        if before != after:
+            write_private(path, after)
     check = subprocess.run([CORE_BIN, "-t", "-d", BASE_DIR, "-f", config],
                            capture_output=True, text=True, timeout=30)
     if check.returncode != 0:
@@ -591,6 +636,89 @@ def test_delays(names, timeout_ms=5000):
 
 
 # ---------------------------------------------------------------- 共享操作
+def write_private(path, data):
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+        os.replace(tmp.name, path)
+    except BaseException:
+        os.unlink(tmp.name)
+        raise
+
+
+def port_config(data, mixed, controller):
+    text = set_top_scalar(data.decode(), "mixed-port", str(mixed))
+    return set_top_scalar(text, "external-controller", f"127.0.0.1:{controller}").encode()
+
+
+def set_ports(mixed, controller):
+    mixed = parse_port(mixed, "混合代理端口")
+    controller = parse_port(controller, "控制端口")
+    if mixed == controller:
+        raise ValueError("混合代理端口与控制端口不能相同")
+    old = MIXED_PORT, CONTROLLER_PORT
+    new = effective_ports(mixed, controller)
+    message = f"混合代理 {mixed}，控制 {controller}"
+    if (mixed, controller) == old:
+        return {"ok": True, "ports_saved": True, "message": message + "，无变更，未重启"}
+    status = core_status()
+    running = status["running"] or status.get("abnormal", False)
+    for label, port, current in zip(("混合代理", "控制"), (mixed, controller), old):
+        if port != current and not (status["running"] and port in old) and port_open(port):
+            raise ValueError(f"{label}端口 {port} 已被占用")
+
+    settings = Path(PORTS_FILE)
+    data = (json.dumps(dict(mixed=mixed, controller=controller)) + "\n").encode()
+    changes = {}
+    for path in (Path(CONFIG), Path(TUN_CONFIG)):
+        if path.exists():
+            before = path.read_bytes()
+            changes[path] = before, port_config(before, *new)
+    changes[settings] = (settings.read_bytes() if settings.exists() else None), data
+
+    written = []
+    restarting = False
+    mode = status.get("mode") or "normal"
+    try:
+        for path, (before, after) in changes.items():
+            write_private(path, after)
+            written.append(path)
+        use_ports(*new)
+        if running and new != old:
+            restarting = True
+            restart_core(mode)
+    except Exception as error:
+        use_ports(*old)
+        failures = []
+        for path in reversed(written):
+            try:
+                before = changes[path][0]
+                if before is None:
+                    path.unlink()
+                else:
+                    write_private(path, before)
+            except OSError as rollback:
+                failures.append(str(rollback))
+        if restarting and not failures:
+            try:
+                start_core(mode)
+            except Exception as recovery:
+                failures.append(str(recovery))
+        result = "回滚异常：" + "、".join(failures) if failures else "已回滚"
+        raise RuntimeError(f"端口应用失败（{result}）：{error}") from error
+
+    if restarting:
+        message += f"，内核已重启（{new[0]}/{new[1]}）" if new != (mixed, controller) else "，内核已重启生效"
+    elif running:
+        message += "，当前端口未变，未重启"
+    else:
+        message += "，内核未运行，下次启动生效"
+    if new != (mixed, controller):
+        message += "，覆盖项需去掉环境变量"
+    return {"ok": True, "ports_saved": True, "message": "已保存：" + message}
+
+
 def restart_core(mode=None):
     mode = mode or (pid_mode(read_pid()) if pid_alive(read_pid()) else "normal")
     stop_core()

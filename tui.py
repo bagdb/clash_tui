@@ -1,5 +1,6 @@
 """Clash/Mihomo 全屏终端面板。只有主线程访问 curses。"""
 import curses
+import os
 import queue
 import threading
 import time
@@ -12,9 +13,10 @@ from pathlib import Path
 
 import panel
 
-TABS = ("状态", "节点", "订阅", "测试", "日志")
+TABS = ("状态", "节点", "订阅", "测试", "设置", "日志")
 MODES = {"rule": "规则", "global": "全局", "direct": "直连"}
 ACTIONS = ("启动普通代理", "启动 TUN（需 root）", "重启", "停止", "运行模式", "清理运行文件")
+PORTS = ("混合代理端口", "控制端口")
 SUBS = ("订阅链接", "本地文件路径")
 HELP = (
     ("Tab / Shift-Tab", "切换页签"),
@@ -28,6 +30,7 @@ HELP = (
     ("t / f", "测速筛选结果 / 切到最快节点"),
     ("输入或 Enter", "订阅 · 编辑当前框"),
     ("Enter  t/r", "测试 · 单站 / 全部站点"),
+    ("输入 Enter Esc", "设置 · 改端口、保存、恢复"),
     ("退格  Enter  Esc", "删除、提交、取消"),
 )
 BOLD, DIM, REV = curses.A_BOLD, curses.A_DIM, curses.A_REVERSE
@@ -264,6 +267,11 @@ class App:
         self.due = 0
         self.styles = palette()
         self.fields = ["", ""]
+        self.reset_ports()
+
+    def reset_ports(self):
+        self.ports = [str(panel.MIXED_PORT), str(panel.CONTROLLER_PORT)]
+        self.edited_ports = set()
 
     def refilter(self):
         self.active = next((g for g in self.groups if g["name"] == self.group), {})
@@ -311,7 +319,11 @@ class App:
             self.delays.update((n["name"], n["delay"]) for n in batch)
         if finished:
             try:
-                self.message = self.job.result()["message"]
+                result = self.job.result()
+                self.message = result["message"]
+                if result.get("ports_saved"):
+                    self.reset_ports()
+                    self.status["port"] = panel.MIXED_PORT
             except Exception as error:
                 self.message = f"失败：{error}"
             self.job = None
@@ -320,7 +332,7 @@ class App:
             self.refresh = self.pool.submit(snapshot)
 
     def items(self):
-        return {"状态": ACTIONS, "订阅": SUBS, "节点": self.rows, "测试": SITES, "日志": self.logs}[self.tab]
+        return {"状态": ACTIONS, "订阅": SUBS, "设置": PORTS, "节点": self.rows, "测试": SITES, "日志": self.logs}[self.tab]
 
     def put(self, y, x, line, color="normal", attr=0, end=None, selected=False):
         limit = min(self.w - 1, end if end is not None else self.w)
@@ -376,18 +388,26 @@ class App:
                      REV | BOLD if active else 0)
 
     def form(self):
-        saved = self.status["subscription_saved"]
-        title = "已保存链接 · 留空复用" if saved else "尚未保存链接"
+        if self.tab == "设置":
+            fields = self.ports
+            overrides = "、".join(name for name in panel.PORT_ENV if name in os.environ)
+            title = "环境变量覆盖：" + overrides if overrides else "端口设置"
+            note = ("保存后需去掉对应环境变量并重新启动才生效" if overrides
+                    else "端口范围 1–65535，保存后自动重启运行中的内核")
+        else:
+            fields = self.fields
+            title = "已保存链接 · 留空复用" if self.status["subscription_saved"] else "尚未保存链接"
+            note = "本地导入后，运行中的内核需手动重启"
         self.box(self.start, 0, self.h-self.start-2, self.w-1, title, True)
         y = self.start+1
-        for i, label in enumerate(SUBS):
+        for i, label in enumerate(self.items()):
             focus = i == self.index
             if self.h-self.start < 10 and not focus:
                 continue
-            self.field(y, 2, self.w-5, label, self.fields[i], focus)
+            self.field(y, 2, self.w-5, label, fields[i], focus)
             y += 3
         if y < self.h-3:
-            self.put(y, 3, "本地导入后，运行中的内核需手动重启", "dim", end=self.w-2)
+            self.put(y, 3, note, "dim", end=self.w-2)
 
     def listing(self, items, mode):
         n = len(items)
@@ -463,7 +483,7 @@ class App:
         self.header(mode)
         items = self.items()
         self.index, self.top = viewport(self.index, self.top, len(items), self.height)
-        if self.tab == "订阅":
+        if self.tab in ("订阅", "设置"):
             self.form()
         else:
             self.listing(items, mode)
@@ -479,6 +499,8 @@ class App:
                     hint = "↑↓ 选框 输入/Enter 编辑 Tab 切页 ? 帮助 q 退出"
                 else:
                     hint += " ↑↓ 换框"
+        elif self.tab == "设置":
+            hint = "↑↓ 选框 输入替换 Backspace 删除 Enter 保存 Esc 恢复 Tab 切页 ? 帮助 q 退出"
         elif self.tab == "节点":
             hint = "/ 搜索 [] 切组 ←→ 地区 t 测速 f 最快 g/G 首尾 Tab 切页 ? 帮助 q 退出"
         elif self.tab == "测试":
@@ -552,6 +574,22 @@ class App:
             self.dialog = "编辑"
             self.fields[i] = edit_text(self.fields[i], raw)
 
+    def port_key(self, raw, key):
+        i = self.index
+        if key == "esc":
+            self.reset_ports()
+        elif key in ("up", "down", "next", "prev"):
+            self.index = int(key in ("down", "next"))
+        elif self.job:
+            return
+        elif key == "enter":
+            self.submit(panel.set_ports, *self.ports)
+        elif key == "erase" or isinstance(raw, str) and raw.isprintable():
+            if key != "erase" and i not in self.edited_ports:
+                self.ports[i] = ""
+            self.edited_ports.add(i)
+            self.ports[i] = edit_text(self.ports[i], raw)
+
     def handle(self, raw):
         key = KEYS.get(raw, raw)
         if raw == curses.KEY_RESIZE:
@@ -559,6 +597,9 @@ class App:
         if self.dialog == "帮助":
             self.dialog = ""
             return key == "q"
+        if self.tab == "设置" and key not in ("tab", "backtab", "q", "?", "r"):
+            self.port_key(raw, key)
+            return
         if self.tab == "订阅" and key not in ("tab", "backtab"):
             # 编辑期间，字母快捷键也是链接或路径的一部分。
             if self.dialog or raw not in ("q", "?", "r", "j", "k"):

@@ -9,7 +9,7 @@ import tui
 
 class SiteTests(unittest.TestCase):
     def test_sites(self):
-        self.assertEqual(tui.TABS, ("状态", "节点", "订阅", "测试", "日志"))
+        self.assertEqual(tui.TABS, ("状态", "节点", "订阅", "测试", "设置", "日志"))
         self.assertEqual(len(dict(tui.SITES)), 10)
         self.assertEqual(dict(tui.SITES)["Claude"], "https://claude.ai")
         self.assertTrue(all(url.startswith("https://") for _, url in tui.SITES))
