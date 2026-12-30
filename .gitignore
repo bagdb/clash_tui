@@ -12,3 +12,9 @@
 # Downloaded rule databases
 /geoip.metadb
 /geosite.dat
+
+# Panel runtime
+/panel.token
+# Vendored offline components must stay tracked
+!/vendor/geoip.metadb
+!/vendor/geosite.dat
