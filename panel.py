@@ -103,27 +103,43 @@ def port_open(port):
 
 def core_status():
     pid = read_pid()
-    running = pid_alive(pid)
+    alive = pid_alive(pid)
+    proxy = port_open(MIXED_PORT)
+    controller = port_open(CONTROLLER_PORT)
+    running = alive and proxy and controller
     return {
         "running": running,
-        "pid": pid if running else None,
-        "mode": pid_mode(pid) if running else None,
+        "abnormal": alive and not running,
+        "pid": pid if alive else None,
+        "mode": pid_mode(pid) if alive else None,
         "core_installed": os.path.isfile(CORE_BIN) and os.access(CORE_BIN, os.X_OK),
         "config_exists": os.path.isfile(CONFIG),
         "tun_config_exists": os.path.isfile(TUN_CONFIG),
         "subscription_saved": os.path.isfile(SUB_FILE),
         "geoip_ready": os.path.isfile(os.path.join(BASE_DIR, "geoip.metadb")),
         "geosite_ready": os.path.isfile(os.path.join(BASE_DIR, "geosite.dat")),
-        "proxy_listening": port_open(MIXED_PORT),
-        "controller_listening": port_open(CONTROLLER_PORT),
+        "proxy_listening": proxy,
+        "controller_listening": controller,
         "is_root": hasattr(os, "geteuid") and os.geteuid() == 0,
         "base_dir": BASE_DIR,
     }
 
 
 def start_core(mode="normal"):
-    if pid_alive(read_pid()):
-        return {"ok": True, "message": "内核已在运行", **core_status()}
+    status = core_status()
+    if status["running"]:
+        return {"ok": True, "message": "内核已在运行", **status}
+    if status["abnormal"]:
+        raise RuntimeError("内核进程仍在运行，但代理或控制端口未监听，请检查日志并重启")
+    occupied = []
+    if status["proxy_listening"]:
+        occupied.append(f"混合代理端口 {MIXED_PORT}")
+    if status["controller_listening"]:
+        occupied.append(f"控制端口 {CONTROLLER_PORT}")
+    if occupied:
+        raise RuntimeError("、".join(occupied) + " 已被占用，可能是其他用户或进程占用。"
+                           "请更换端口（例如 CLASH_MIXED_PORT=7891 CLASH_CONTROLLER_PORT=9091），"
+                           "然后重新更新订阅或运行 ./setup.sh")
     config = TUN_CONFIG if mode == "tun" else CONFIG
     if not (os.path.isfile(CORE_BIN) and os.access(CORE_BIN, os.X_OK)):
         raise RuntimeError("内核未安装：请先运行 ./setup.sh（只用本地预置组件，不联网）")
@@ -135,19 +151,39 @@ def start_core(mode="normal"):
                            capture_output=True, text=True, timeout=30)
     if check.returncode != 0:
         raise RuntimeError("配置校验失败：" + (check.stdout + check.stderr).strip()[-500:])
-    log = open(LOG_FILE, "ab")
-    proc = subprocess.Popen([CORE_BIN, "-d", BASE_DIR, "-f", config],
-                            stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-                            start_new_session=True, cwd=BASE_DIR)
-    with open(PID_FILE, "w", encoding="utf-8") as f:
-        f.write(str(proc.pid))
-    for _ in range(30):
-        if port_open(MIXED_PORT):
-            return {"ok": True, "message": f"已启动（{'TUN' if mode == 'tun' else '普通'}模式）", **core_status()}
-        if proc.poll() is not None:
-            break
-        time.sleep(0.3)
-    raise RuntimeError("启动后端口未监听，最近日志：" + tail_log(15))
+    with open(LOG_FILE, "ab") as log:
+        proc = subprocess.Popen([CORE_BIN, "-d", BASE_DIR, "-f", config],
+                                stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                                start_new_session=True, cwd=BASE_DIR)
+    try:
+        with open(PID_FILE, "w", encoding="utf-8") as f:
+            f.write(str(proc.pid))
+        for _ in range(30):
+            if proc.poll() is not None:
+                raise RuntimeError("内核启动后退出，最近日志：" + tail_log(15))
+            status = core_status()
+            if status["running"] and status["pid"] == proc.pid and proc.poll() is None:
+                label = "TUN" if mode == "tun" else "普通"
+                return {"ok": True, "message": f"已启动（{label}模式）", **status}
+            time.sleep(0.3)
+        raise RuntimeError("启动超时，代理或控制端口未监听，最近日志：" + tail_log(15))
+    except BaseException:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if read_pid() == proc.pid:
+            try:
+                os.remove(PID_FILE)
+            except OSError:
+                pass
+        raise
 
 
 def stop_core():
@@ -459,6 +495,8 @@ def fetch_subscription(url):
 
 # ---------------------------------------------------------------- 内核控制接口
 def controller_api(method, path, data=None, timeout=10):
+    if not core_status()["running"]:
+        raise RuntimeError("本目录内核未正常运行，无法访问控制接口")
     body = json.dumps(data, ensure_ascii=False).encode() if data is not None else None
     req = urllib.request.Request(CONTROLLER + path, data=body, method=method,
                                  headers={"Content-Type": "application/json"})
@@ -646,7 +684,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/status":
                 status = core_status()
-                if status["controller_listening"]:
+                if status["running"]:
                     try:
                         status["version"] = controller_api("GET", "/version", timeout=3).get("version")
                         status["run_mode"] = controller_api("GET", "/configs", timeout=3).get("mode")
@@ -776,7 +814,7 @@ async function pasteSub(){try{const d=await api('/api/subscription/paste',
 catch(e){msg('失败：'+e.message);}refresh();}
 async function refresh(){try{const s=await api('/api/status');
 document.getElementById('status').innerHTML=
-`<span class="badge ${s.running?'on':'off'}">${s.running?'运行中':'未运行'}</span>`+
+`<span class="badge ${s.running?'on':'off'}">${s.running?'运行中':s.abnormal?'异常：端口未监听':'未运行'}</span>`+
 (s.running?`<span class="badge">${s.mode==='tun'?'TUN 模式':'普通模式'} · PID ${s.pid}</span>`:'')+
 `<span class="badge">内核 ${s.core_installed?'已安装':'未安装（运行 setup.sh）'}</span>`+
 `<span class="badge">配置 ${s.config_exists?'已有':'无'}</span>`+

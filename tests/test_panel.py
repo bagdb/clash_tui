@@ -104,6 +104,91 @@ class CountryTest(unittest.TestCase):
         self.assertEqual(panel.detect_country("神秘节点"), "其他")
 
 
+class CoreTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+
+        def mock(target, **kwargs):
+            patcher = patch(target, **kwargs)
+            self.addCleanup(patcher.stop)
+            return patcher.start()
+
+        for name in ("PID_FILE", "LOG_FILE", "CONFIG", "CORE_BIN", "SUB_FILE"):
+            mock("panel." + name, new=os.path.join(tmp.name, name))
+        for path in (panel.CONFIG, panel.CORE_BIN):
+            open(path, "w").close()
+            os.chmod(path, 0o700)
+        self.ports = mock("panel.port_open", return_value=False)
+        self.alive = mock("panel.pid_alive", side_effect=lambda pid: pid == 123)
+        mock("panel.pid_mode", return_value="normal")
+        mock("panel.time.sleep")
+        self.check = mock("panel.subprocess.run")
+        self.check.return_value.returncode = 0
+        self.spawn = mock("panel.subprocess.Popen")
+        self.proc = self.spawn.return_value
+        self.proc.pid = 123
+        self.proc.poll.return_value = None
+
+    def test_conflicts(self):
+        for port in (panel.MIXED_PORT, panel.CONTROLLER_PORT):
+            with self.subTest(port=port):
+                self.ports.side_effect = lambda p: p == port
+                with self.assertRaises(RuntimeError) as caught:
+                    panel.start_core()
+                for hint in (str(port), "其他用户", "CLASH_MIXED_PORT", "CLASH_CONTROLLER_PORT", "订阅"):
+                    self.assertIn(hint, str(caught.exception))
+                self.assertFalse(os.path.exists(panel.PID_FILE))
+        self.check.assert_not_called()
+        self.spawn.assert_not_called()
+
+    def test_start_waits_for_both_ports(self):
+        self.ports.side_effect = [False, False, True, False, True, True]
+        self.assertTrue(panel.start_core()["running"])
+        self.assertEqual(panel.read_pid(), 123)
+        self.proc.terminate.assert_not_called()
+
+    def test_abnormal(self):
+        with open(panel.PID_FILE, "w") as f:
+            f.write("123")
+        for port in (panel.MIXED_PORT, panel.CONTROLLER_PORT):
+            self.ports.side_effect = lambda p: p == port
+            status = panel.core_status()
+            self.assertTrue(status["abnormal"])
+            self.assertFalse(status["running"])
+            self.assertEqual(status["pid"], 123)
+            with self.assertRaisesRegex(RuntimeError, "未监听"):
+                panel.start_core()
+        self.spawn.assert_not_called()
+
+    def test_timeout(self):
+        self.ports.side_effect = lambda p: panel.read_pid() == 123 and p == panel.MIXED_PORT
+        self.proc.wait.side_effect = [subprocess.TimeoutExpired("core", 2), 0]
+        with self.assertRaisesRegex(RuntimeError, "超时"):
+            panel.start_core()
+        self.proc.terminate.assert_called_once()
+        self.proc.kill.assert_called_once()
+        self.assertFalse(os.path.exists(panel.PID_FILE))
+
+    def test_exit(self):
+        self.proc.poll.return_value = 1
+        with self.assertRaisesRegex(RuntimeError, "退出"):
+            panel.start_core()
+        self.proc.terminate.assert_not_called()
+        self.assertFalse(os.path.exists(panel.PID_FILE))
+
+    @patch("panel.fetch_subscription")
+    @patch("panel.apply_subscription", return_value={"message": "更新成功"})
+    def test_restart_conflict(self, apply, fetch):
+        self.ports.return_value = True
+        with self.assertRaisesRegex(RuntimeError, "占用"):
+            panel.restart_core()
+        self.alive.side_effect = [True, False, False, False]
+        with self.assertRaisesRegex(RuntimeError, "占用"):
+            panel.update_subscription("https://example.org/sub")
+        self.spawn.assert_not_called()
+
+
 class StatusTest(unittest.TestCase):
     def test_status_shape(self):
         with patch.object(panel, "port_open", return_value=False):

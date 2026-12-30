@@ -358,6 +358,8 @@ class App:
         s = self.status
         x = self.put(0, 0, " Mihomo ", "cyan", BOLD)
         state, color = ("运行中", "green") if s["running"] else ("未运行", "red")
+        if s.get("abnormal"):
+            state = "异常：端口未监听"
         x = self.put(0, x, f" {state} ", color, BOLD | REV)
         if s["running"] and s["mode"] == "tun":
             x = self.put(0, x+1, " TUN ", "yellow", BOLD | REV)
