@@ -28,7 +28,7 @@ HELP = (
     ("← → / Enter", "状态 · 切换运行模式"),
     ("[ ]  ← →", "节点 · 切换组、地区"),
     ("/", "节点 · 搜索，留空清除"),
-    ("t / f", "测速筛选结果 / 切到最快节点"),
+    ("t / f", "测速 / 测后选最快，中途可 Enter 切换"),
     ("输入或 Enter", "订阅 · 编辑当前框"),
     ("Enter  t/r", "测试 · 单站 / 全部站点"),
     ("输入 Enter Esc", "设置 · 改端口、保存、恢复"),
@@ -249,7 +249,7 @@ def import_file(path):
     return panel.apply_subscription(Path(path).expanduser().read_text(encoding="utf-8-sig"))
 
 
-def measure(group, names, fastest, events, cancel):
+def measure(names, events, cancel):
     best = None
     for start in range(0, len(names), 8):
         if cancel.is_set():
@@ -260,16 +260,20 @@ def measure(group, names, fastest, events, cancel):
             if delay and delay > 0 and (best is None or delay < best["delay"]):
                 best = row
         events.put((batch, f"测速 {start + len(batch)}/{len(names)}"))
-    if not best:
-        return {"message": "测速完成，无可用结果"}
-    if fastest and not cancel.is_set():
-        panel.select_node(group, best["name"])
-    label = "已切换到最快节点" if fastest else "最快"
-    return {"message": f"{label} {best['name']}  {best['delay']} ms"}
+    return best
+
+
+def select_fastest(group, best):
+    panel.select_node(group, best["name"])
+    return {"message": f"f 测速完成，{group} 已切换到最快节点 {best['name']}  {best['delay']} ms"}
 
 
 class App:
     def __init__(self, screen, pool, probes=None):
+        self.measure_pool = ThreadPoolExecutor(max_workers=1)
+        self.measurement = None
+        self.selection = None
+        self.notice_until = 0
         self.probes = probes
         self.pending = {}
         self.results = {}
@@ -313,6 +317,16 @@ class App:
         else:
             self.message = message
 
+    def notice(self, text):
+        self.notice_text = text
+        self.notice_until = time.monotonic() + 2
+
+    def busy(self):
+        if self.measurement or self.job:
+            self.notice("测速中，请稍后重试" if self.measurement else "处理中，请稍后重试")
+            return True
+        return False
+
     def submit(self, func, *args):
         self.job = self.pool.submit(func, *args)
         self.message = "处理中…"
@@ -352,15 +366,23 @@ class App:
                 self.refresh_error = reason
             self.refresh = None
             self.due = time.monotonic() + 5
-        finished = self.job and self.job.done()
+        measured = self.measurement and self.measurement.done()
         while not self.events.empty():
             batch, progress = self.events.get_nowait()
             self.notify(progress)
-            self.delays.update((n["name"], n["delay"]) for n in batch)
-        if finished:
+            self.delays.update(((self.measure_group, n["name"]), n["delay"]) for n in batch)
+        if self.job and self.job.done():
             try:
                 result = self.job.result()
-                self.notify(result["message"])
+                if self.selection:
+                    group, name = self.selection
+                    for item in self.groups:
+                        if item["name"] == group:
+                            item["now"] = name
+                    suffix = f"，f 会为 {self.measure_group} 选最快（如有可用结果）" if self.auto_select else ""
+                    self.notice(f"已切换 {group} -> {name}（测速{'已结束' if measured else '继续中'}{suffix}）")
+                else:
+                    self.notify(result["message"])
                 if self.submitted_field and message_level(result["message"]) != "red":
                     i, value = self.submitted_field
                     if self.fields[i] == value:
@@ -371,9 +393,23 @@ class App:
             except Exception as error:
                 self.notify(f"失败：{error}")
             self.submitted_field = None
-            self.job = None
+            self.job = self.selection = None
             self.due = 0
-        if not self.job and not self.refresh and time.monotonic() >= self.due:
+        # 手动切换先完成，再提交 f 的最终切换。
+        if measured and not self.job:
+            try:
+                best = self.measurement.result()
+                if not best:
+                    self.notify("测速完成，无可用结果")
+                elif self.auto_select:
+                    self.submit(select_fastest, self.measure_group, best)
+                else:
+                    self.notify(f"{self.measure_group} 测速完成，最快 {best['name']}  {best['delay']} ms")
+            except Exception as error:
+                self.notify(f"测速失败：{error}")
+            self.measurement = None
+            self.due = 0
+        if not self.measurement and not self.job and not self.refresh and time.monotonic() >= self.due:
             self.refresh = self.pool.submit(snapshot)
 
     def items(self):
@@ -490,8 +526,9 @@ class App:
                 write(1, " " * max(0, self.w-4))
             if self.tab == "节点":
                 name = row["name"]
-                ms = self.delays.get(name, row["delay"])
-                level = delay_level(ms, name in self.delays)
+                delay_key = (self.group, name)
+                ms = self.delays.get(delay_key, row["delay"])
+                level = delay_level(ms, delay_key in self.delays)
                 delay = "—" if level == "dim" else ("超时" if not ms or ms < 0 else f"{ms} ms")
                 current = name == self.active.get("now")
                 if current:
@@ -558,7 +595,8 @@ class App:
             self.form()
         else:
             self.listing(items, mode)
-        self.put(self.h-2, 1, self.message, message_level(self.message), BOLD)
+        message = self.notice_text if time.monotonic() < self.notice_until else self.message
+        self.put(self.h-2, 1, message, message_level(message), BOLD)
         hint = "Tab/Shift-Tab 切页 ↑↓/jk 移动 Enter 确认 r 刷新 ? 帮助 q 退出"
         if self.dialog == "搜索" or self.tab == "订阅":
             hint = "Enter 提交 Esc 取消 Backspace 删除"
@@ -625,10 +663,17 @@ class App:
                     self.submit((panel.restart_core, panel.stop_core)[i - 2])
         elif self.tab == "节点" and self.rows:
             if key == "enter":
-                self.submit(panel.select_node, self.group, self.rows[i]["name"])
+                args = self.group, self.rows[i]["name"]
+                if self.measurement:
+                    self.selection = args
+                    self.job = self.pool.submit(panel.select_node, *args)
+                else:
+                    self.submit(panel.select_node, *args)
             elif key in ("t", "f"):
-                self.submit(measure, self.group, [n["name"] for n in self.rows],
-                            key == "f", self.events, self.cancel)
+                self.measure_group = self.group
+                self.auto_select = key == "f"
+                self.measurement = self.measure_pool.submit(
+                    measure, [n["name"] for n in self.rows], self.events, self.cancel)
                 self.message = f"测速 0/{len(self.rows)}"
 
     def form_key(self, raw, key):
@@ -639,7 +684,7 @@ class App:
         elif key == "esc":
             self.fields[i] = self.dialog = ""
         elif key == "enter" and (self.dialog or self.fields[i]):
-            if not self.job:
+            if not self.busy():
                 self.submit((panel.update_subscription, import_file)[i], self.fields[i].strip())
                 self.submitted_field = (i, self.fields[i])
                 self.dialog = ""
@@ -653,7 +698,7 @@ class App:
             self.reset_ports()
         elif key in ("up", "down", "next", "prev"):
             self.index = int(key in ("down", "next"))
-        elif self.job:
+        elif self.busy():
             return
         elif key == "enter":
             self.submit(panel.set_ports, *self.ports)
@@ -717,8 +762,12 @@ class App:
                 self.region = "全部"
             self.index = self.top = 0
             self.refilter()
-        elif not self.job:
+        elif self.tab == "节点" and key == "enter" and not self.job:
             self.action(key)
+        elif (key == "enter" or self.tab == "节点" and key in ("t", "f")
+              or self.tab == "状态" and self.index == 4 and key in ("left", "right")):
+            if not self.busy():
+                self.action(key)
 
     def read_log(self):
         self.logs = panel.tail_log().splitlines()
@@ -741,6 +790,7 @@ class App:
                     break
         finally:
             self.cancel.set()
+            self.measure_pool.shutdown()
 
 
 def main(screen):

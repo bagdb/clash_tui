@@ -64,7 +64,8 @@ class NavigationTest(unittest.TestCase):
         delays.side_effect = lambda names: {"results": [
             {"name": n, "delay": int(n) or None} for n in names]}
         events = queue.Queue()
-        tui.measure("组", list("098765431"), True, events, threading.Event())
+        best = tui.measure(list("098765431"), events, threading.Event())
+        tui.select_fastest("组", best)
         select.assert_called_once_with("组", "1")
         self.assertEqual(events.get_nowait()[1], "测速 8/9")
         self.assertEqual(events.get_nowait()[1], "测速 9/9")
@@ -219,3 +220,100 @@ class PopupTest(unittest.TestCase):
                         body.append(text)
                 put.reset_mock()
         self.assertEqual("".join(body), app.failure)
+
+
+class MeasurementTest(unittest.TestCase):
+    def setUp(self):
+        pool = tui.ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(pool.shutdown)
+        with patch("tui.palette", return_value={}), patch("panel.core_status", return_value={}):
+            app = self.app = tui.App(None, pool)
+        self.addCleanup(app.measure_pool.shutdown)
+        app.tab, app.group = "节点", "甲"
+        nodes = [{"country": "中国", "name": str(i)} for i in range(9)]
+        app.groups = [{"name": group, "nodes": nodes} for group in "甲乙"]
+        app.refilter()
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+        def delays(names):
+            if names == ["8"]:
+                self.started.set()
+                if not self.release.wait(5):
+                    raise TimeoutError()
+            return {"results": [{"name": n, "delay": 10-int(n)} for n in names]}
+
+        mock = patch("panel.test_delays", side_effect=delays)
+        self.delays = mock.start()
+        self.addCleanup(mock.stop)
+        self.addCleanup(self.release.set)
+
+    def start(self, key="t"):
+        self.app.handle(key)
+        self.assertTrue(self.started.wait(2))
+        self.app.poll()
+        return self.app.measurement
+
+    @patch("panel.select_node")
+    def test_switch_during_measurement(self, select):
+        app = self.app
+        measurement = self.start()
+        for key in ("]", "/", "0", "\n", curses.KEY_RIGHT, "\n"):
+            app.handle(key)
+        app.job.result(timeout=2)
+        app.poll()
+        select.assert_called_once_with("乙", "0")
+        self.assertIn("测速继续中", app.notice_text)
+        self.assertEqual(app.groups[1]["now"], "0")
+        self.assertFalse(measurement.done())
+        self.assertEqual(app.delays["甲", "0"], 10)
+        self.assertNotIn(("乙", "0"), app.delays)
+        self.release.set()
+        measurement.result(timeout=2)
+        with patch("tui.snapshot", return_value=({}, [])):
+            app.poll()
+            app.refresh.result(timeout=2)
+        self.assertEqual(app.delays["甲", "8"], 2)
+        select.assert_called_once()
+
+    @patch("panel.select_node", side_effect=ValueError("切换被拒绝"))
+    def test_switch_failure(self, select):
+        app = self.app
+        measurement = self.start()
+        app.handle("\n")
+        app.job.exception(timeout=2)
+        app.poll()
+        self.assertIn("切换被拒绝", app.failure)
+        self.assertFalse(measurement.done())
+
+    def test_repeat_and_busy(self):
+        app = self.app
+        measurement = self.start()
+        for key in "ttf":
+            app.handle(key)
+            self.assertIs(app.measurement, measurement)
+            self.assertFalse(app.auto_select)
+        for app.tab in ("状态", "订阅", "设置"):
+            app.fields[0] = "url"
+            app.handle("\n")
+            self.assertIsNone(app.job)
+            self.assertIn("稍后重试", app.notice_text)
+
+    @patch("panel.select_node")
+    def test_fastest_after_manual(self, select):
+        app = self.app
+        measurement = self.start("f")
+        manual = threading.Event()
+        self.addCleanup(manual.set)
+        select.side_effect = lambda group, name: manual.wait(5)
+        app.handle("\n")
+        self.release.set()
+        measurement.result(timeout=2)
+        app.poll()
+        self.assertIs(app.measurement, measurement)
+        manual.set()
+        app.job.result(timeout=2)
+        app.poll()
+        self.assertIn("f 会为 甲", app.notice_text)
+        app.job.result(timeout=2)
+        self.assertEqual([c.args for c in select.call_args_list], [("甲", "0"), ("甲", "8")])
