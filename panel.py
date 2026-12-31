@@ -321,12 +321,19 @@ def remove_pid():
         sudo_noninteractive("rm", "-f", "--", PID_FILE)
 
 
-def stop_core():
+def stop_core(expected=None):
     pid = effective_pid()
+    if expected and pid != expected[0]:
+        raise RuntimeError("内核进程已变化，请刷新后重试")
     if pid is None:
         remove_pid()
         return {"ok": True, "message": "内核未运行", **core_status()}
     for sig, attempts in ((signal.SIGTERM, 50), (signal.SIGKILL, 10)):
+        if expected:
+            # sudo 验证或等待退出期间，PID 文件和进程都可能变化。
+            argv = os.fsdecode(Path(f"/proc/{pid}/cmdline").read_bytes()).rstrip("\0").split("\0")
+            if not matches_core(argv) or (pid, pid_owner(pid), pid_mode(pid)) != expected:
+                raise RuntimeError("无法确认原内核身份，请刷新后重试")
         signal_core(pid, sig)
         for _ in range(attempts):
             # 回收本面板启动的子进程，避免把僵尸进程当作仍在运行。
@@ -335,10 +342,30 @@ def stop_core():
             except ChildProcessError:
                 pass
             if not pid_alive(pid):
-                remove_pid()
+                if not expected or read_pid() == pid:
+                    remove_pid()
                 return {"ok": True, "message": "已停止", **core_status()}
             time.sleep(0.2)
     raise RuntimeError(f"停止超时，进程 {pid} 仍存在")
+
+
+def switch_core(mode, pid, owner):
+    previous = "normal" if mode == "tun" else "tun"
+    try:
+        stop_core(expected=(pid, owner, previous))
+    except Exception as error:
+        alive = pid_alive(pid)
+        state = "旧内核仍在运行" if alive else "旧内核已停止"
+        if alive and isinstance(error, SudoPasswordRequired):
+            raise SudoPasswordRequired(f"{state}：{error}") from error
+        raise RuntimeError(f"{state}，停止操作失败：{error}") from error
+    try:
+        result = start_core(mode)
+        if result.get("mode", mode) != mode:
+            raise RuntimeError("已有其他模式的内核在运行")
+        return result
+    except Exception as error:
+        raise RuntimeError(f"旧内核已停止，新内核启动失败：{error}") from error
 
 
 def tail_log(lines=200):

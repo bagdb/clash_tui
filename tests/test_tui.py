@@ -201,6 +201,50 @@ class PopupTest(unittest.TestCase):
                          ["a中", "文b", "", "123", "4"])
         self.assertEqual(tui.wrap_cells("中文", 0), [])
 
+    def test_switch_tun(self):
+        app = self.app
+        app.status = dict(running=True, pid=123, owner="agdb", mode="normal", is_root=True)
+        app.index = 1
+        for key in ("q", "Y", "\n", curses.KEY_DOWN):
+            app.handle("\n")
+            self.assertEqual(app.dialog, "确认")
+            self.assertFalse(app.handle(key))
+            self.assertEqual(app.dialog, "")
+            app.pool.submit.assert_not_called()
+        app.handle("\n")
+        app.h, app.w = 24, 80
+        with patch.object(app, "box"), patch.object(app, "put") as put:
+            app.popup()
+            self.assertIn("停止 agdb 的普通代理，并以 root 启动 TUN", put.call_args_list[0].args[2])
+        app.status["pid"] = 456
+        app.handle("y")
+        app.pool.submit.assert_called_once_with(tui.panel.switch_core, "tun", 123, "agdb")
+        app.job.result.side_effect = RuntimeError("旧内核已停止，新内核启动失败：配置错误")
+        app.poll()
+        self.assertIn("旧内核已停止", app.failure)
+        with patch.object(app, "box") as box, patch.object(app, "put"):
+            app.popup()
+            self.assertEqual(box.call_args.kwargs["color"], "red")
+
+    def test_switch_normal(self):
+        app = self.app
+        app.status = dict(running=True, pid=123, owner="root", mode="tun", is_root=False)
+        app.handle("\n")
+        app.pool.submit.assert_not_called()
+        app.handle("y")
+        app.pool.submit.assert_called_once_with(tui.panel.switch_core, "normal", 123, "root")
+        self.assertEqual(app.retry, (tui.panel.switch_core, ("normal", 123, "root")))
+
+    def test_same_mode(self):
+        app = self.app
+        for i, mode in enumerate(("normal", "tun")):
+            app.index = i
+            app.status = dict(running=True, pid=123, owner="agdb", mode=mode, is_root=True)
+            app.handle("\n")
+            self.assertEqual(app.dialog, "")
+            app.pool.submit.assert_called_with(tui.panel.start_core, mode)
+            app.job = None
+
     def test_cleanup(self):
         app = self.app
         app.index = tui.ACTIONS.index("清理运行文件")

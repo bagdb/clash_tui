@@ -25,7 +25,7 @@ HELP = (
     ("↑↓  k/j", "移动或选择输入框"),
     ("PgUp/PgDn  g/G", "翻页、跳首尾（列表）"),
     ("Enter  r", "确认、刷新（日志跳末尾）"),
-    ("弹窗", "清理按 y 确认，失败按任意键关闭"),
+    ("弹窗", "切换内核或清理按 y 确认，失败按任意键关闭"),
     ("?  q", "关闭帮助、退出"),
     ("← → / Enter", "状态 · 切换运行模式"),
     ("[ ]  ← →", "节点 · 切换组、地区"),
@@ -291,6 +291,7 @@ class App:
         self.delays = {}
         self.index = self.top = 0
         self.dialog = self.value = ""
+        self.pending_switch = None
         self.events = queue.Queue()
         self.cancel = threading.Event()
         self.refresh = self.job = None
@@ -330,7 +331,7 @@ class App:
         return False
 
     def submit(self, func, *args):
-        self.retry = (func, args) if func in (panel.stop_core, panel.clean_runtime, panel.restart_core) else None
+        self.retry = (func, args) if func in (panel.stop_core, panel.clean_runtime, panel.restart_core, panel.switch_core) else None
         self.job = self.pool.submit(func, *args)
         if not self.measurement:
             self.message = "处理中…"
@@ -344,12 +345,13 @@ class App:
         # poll 只在主线程执行。每次操作最多交互验证一次。
         func, args = self.retry
         self.retry = None
+        prefix = "旧内核尚未停止，" if func is panel.switch_core else ""
         try:
             with self.suspended():
                 if subprocess.run(["sudo", "-v"]).returncode:
-                    raise RuntimeError("sudo 验证失败")
+                    raise RuntimeError(prefix + "sudo 验证失败")
         except KeyboardInterrupt:
-            raise RuntimeError("已取消 sudo 验证") from None
+            raise RuntimeError(prefix + "已取消 sudo 验证") from None
         self.job = self.pool.submit(func, *args)
         return None
 
@@ -652,6 +654,14 @@ class App:
         if self.failure:
             title, color = "操作失败", "red"
             body, hint = self.failure, "按任意键关闭"
+        elif self.pending_switch:
+            mode, _, owner = self.pending_switch
+            title, color = "确认切换内核模式", "cyan"
+            if mode == "tun":
+                body = f"将停止 {owner} 的普通代理，并以 root 启动 TUN。"
+            else:
+                body = "将通过 sudo 停止 root 的 TUN，并以当前用户启动普通代理。"
+            hint = "y 确认切换 / 其他键取消"
         else:
             title, color = "确认清理", "cyan"
             body = "将停止内核并删除配置、订阅、缓存和日志，保留内核与 Geo 数据。"
@@ -728,8 +738,12 @@ class App:
     def edit(self, raw, key):
         dialog = self.dialog
         if dialog == "确认":
+            switch, self.pending_switch = self.pending_switch, None
             if raw == "y":
-                self.submit(panel.clean_runtime)
+                if switch:
+                    self.submit(panel.switch_core, *switch)
+                else:
+                    self.submit(panel.clean_runtime)
         elif key == "enter":
             value = self.value.strip()
             if dialog == "搜索":
@@ -752,7 +766,20 @@ class App:
                     self.dialog = "确认"
                     self.popup_start = time.monotonic()
                 elif i < 2:
-                    self.submit(panel.start_core, ("normal", "tun")[i])
+                    mode = ("normal", "tun")[i]
+                    status = self.status
+                    owner = status.get("owner")
+                    root = status.get("is_root")
+                    current = status.get("mode")
+                    if status.get("running") and (
+                        (mode == "tun" and root and current == "normal" and owner and owner != "root")
+                        or (mode == "normal" and root is False and current == "tun" and owner == "root")
+                    ):
+                        self.pending_switch = (mode, status["pid"], owner)
+                        self.dialog = "确认"
+                        self.popup_start = time.monotonic()
+                    else:
+                        self.submit(panel.start_core, mode)
                 else:
                     self.submit((panel.restart_core, panel.stop_core)[i - 2])
         elif self.tab == "节点" and self.rows:
