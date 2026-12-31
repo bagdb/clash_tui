@@ -582,6 +582,39 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(tui.clip("中e\u0301文", 3), "中e\u0301")
 
     @patch.dict("os.environ", NO_COLOR="1")
+    @patch("panel.core_status", return_value=dict(running=False))
+    @patch("panel.system_proxy_status", return_value=dict(enabled=False))
+    def test_wide_layout(self, proxy, status):
+        screen = Mock()
+        app = tui.App(screen, None)
+        self.addCleanup(app.measure_pool.shutdown)
+        app.refilter()
+        for width in (160, 240):
+            screen.reset_mock()
+            screen.getmaxyx.return_value = 45, width
+            app.draw()
+            writes = [call.args for call in screen.addstr.call_args_list]
+            tabs = [(x, text, attr) for y, x, text, attr in writes if y == app.start-1]
+            self.assertEqual([text.strip() for _, text, _ in tabs], list(tui.TABS))
+            self.assertEqual(tabs[0][0], 1)
+            for i, (x, text, attr) in enumerate(tabs):
+                self.assertTrue(text.startswith(" ") and text.endswith(" "))
+                self.assertTrue(attr & tui.BOLD)
+                self.assertEqual(bool(attr & tui.REV), i == 0)
+                if i:
+                    left, label, _ = tabs[i-1]
+                    self.assertEqual(x-left-tui.cells(label), 2)
+
+            top = next(y for y, _, text, _ in writes if text.strip() == "内核操作")
+            actions = [(y, x) for y, x, text, _ in writes if text.startswith(tui.ACTIONS)]
+            self.assertEqual(actions, [(top+2+i, 5) for i in range(6)])
+            self.assertIn((top+9, 116), [(y, tui.cells(text)) for y, x, text, _ in writes
+                                         if x == 0 and text.startswith("╰")])
+            self.assertTrue(all(x+tui.cells(text) <= 116 for _, x, text, _ in writes))
+            self.assertIn((top+2, 26), [(y, x) for y, x, text, _ in writes
+                                        if text.startswith("│ 使用本地")])
+
+    @patch.dict("os.environ", NO_COLOR="1")
     @patch("tui.curses.init_pair")
     @patch("panel.core_status", return_value=dict(running=False))
     @patch("panel.system_proxy_status", return_value=dict(enabled=False))
@@ -590,7 +623,7 @@ class RenderTest(unittest.TestCase):
         app = tui.App(screen, None)
         self.addCleanup(app.measure_pool.shutdown)
         app.refilter()
-        for h, w in ((10, 40), (24, 80)):
+        for h, w in ((10, 40), (24, 80), (45, 160)):
             screen.getmaxyx.return_value = h, w
             for index, action in enumerate(tui.ACTIONS):
                 screen.reset_mock()

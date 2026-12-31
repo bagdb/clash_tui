@@ -15,6 +15,7 @@ from pathlib import Path
 
 import panel
 
+MAX_CONTENT_WIDTH = 116
 TABS = ("状态", "节点", "订阅", "测试", "设置", "日志")
 MODES = {"rule": "规则", "global": "全局", "direct": "直连"}
 ACTIONS = ("启动普通代理", "启动 TUN（需 root）", "重启", "停止", "运行模式", "清理运行文件")
@@ -567,8 +568,8 @@ class App:
             self.cursor = y+1, pos
 
     def proxy_field(self, y, title, focus):
-        self.box(y, 2, 3, self.w-5, title, focus, True)
-        end = self.w-5
+        self.box(y, 2, 3, self.content_width-4, title, focus, True)
+        end = self.content_width-4
         try:
             proxy = panel.system_proxy_status()
         except (OSError, RuntimeError):
@@ -613,12 +614,21 @@ class App:
             x = self.put(1, 1, "策略组 ", "dim")
             x = self.put(1, x, self.group or "—", end=self.w//2)
             self.put(1, x, "  →  " + (self.active.get("now") or "—"), "green", BOLD)
-        step = (self.w-1)//len(TABS)
-        for i, tab in enumerate(TABS):
+        gap = 2
+        available = self.w-1 - sum(map(cells, TABS)) - gap*(len(TABS)-1)
+        pad = " " * max(0, min(2, available//(2*len(TABS))))
+        x = 1
+        for tab in TABS:
             active = tab == self.tab
-            label = ("▶" if active else " ") + tab + " "
-            self.put(self.start-1, i*step + max(0, (step-6)//2), label,
-                     "cyan" if active else "normal", REV | BOLD if active else 0)
+            x = self.put(self.start-1, x, pad + tab + pad,
+                         "cyan" if active else "normal", BOLD | REV if active else BOLD) + gap
+
+    @property
+    def content_width(self):
+        # 长节点名和日志可用整行，弹窗仍按真实终端尺寸定位。
+        if self.tab in ("节点", "日志"):
+            return self.w-1
+        return min(self.w-1, MAX_CONTENT_WIDTH)
 
     def dashboard(self, mode):
         s = self.status
@@ -629,7 +639,7 @@ class App:
             switch, color = ("● 开", "green") if enabled else ("○ 关", "dim")
         except (OSError, RuntimeError):
             switch, color = "未知", "yellow"
-        y, w = self.start, self.w-1
+        y, w = self.start, self.content_width
         roomy = self.h >= 20 and w >= 59
         if roomy:
             col = (w+1)//3
@@ -656,20 +666,14 @@ class App:
             title = f"{mode}  代理 {port}  控制 {panel.CONTROLLER_PORT}"
             self.put(self.h-2, 1, "系统代理 " + switch, color, BOLD)
             self.put(self.h-2, 16, "节点 " + node)
-        height = self.h-y-2
+        height = min(self.h-y-2, len(ACTIONS)+4)
         self.box(y, 0, height, w, title, True)
         descriptions = ("使用本地 HTTP / SOCKS 端口", "通过虚拟网卡接管流量",
                         "重新加载配置并启动", "结束当前内核进程",
                         "← →  切换规则、全局或直连", "删除配置、订阅、缓存和日志")
-        # 有多余空间时，优先分隔启动、进程控制与配置操作。
-        stride = 2 if height >= 13 else 1
-        grouped = 10 <= height < 13
-        used = (len(ACTIONS)-1)*stride + 1 + (2 if grouped else 0)
-        pad = max(0, (height-2-used)//2)
+        pad = int(height >= len(ACTIONS)+4)
         for i, label in enumerate(ACTIONS):
-            row = y+1+pad+(i-self.top)*stride
-            if grouped:
-                row += i//2
+            row = y+1+pad+i-self.top
             if not y < row < y+height-1:
                 continue
             selected = i == self.index
@@ -681,7 +685,7 @@ class App:
             self.put(row, 5, label, attr=BOLD if selected else 0, end=w-1, selected=selected)
             desc = descriptions[i] if w >= 56 else ("本地端口", "虚拟网卡", "重载配置",
                                                      "结束进程", "← → 切换", "需确认")[i]
-            self.put(row, max(25, w//2), "│ " + desc, "normal" if selected else "dim",
+            self.put(row, 26, "│ " + desc, "normal" if selected else "dim",
                      end=w-1, selected=selected)
 
     def form(self):
@@ -700,9 +704,24 @@ class App:
             if self.start < self.h-2:
                 self.put(self.start, 0, "请放大窗口", "dim")
             return
-        self.box(self.start, 0, self.h-self.start-2, self.w-1, title, True)
-        y = self.start+1
+        w = self.content_width
         compact = available < 3 * len(self.items())
+        rows = 3 if compact else 3 * len(self.items())
+        space = available - rows
+        lines = []
+        if space and self.tab == "订阅" and self.status.get("subscription_saved"):
+            try:
+                saved = Path(panel.SUB_FILE).read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeError):
+                saved = "读取失败"
+            if space >= 4:
+                lines = wrap_cells(saved, w-8)[:space-3]
+            else:
+                note = saved
+        if lines:
+            rows += len(lines)+2
+        self.box(self.start, 0, rows+2+int(space > 0), w, title, True)
+        y = self.start+1
         for i, label in enumerate(self.items()):
             focus = i == self.index
             if compact and not focus:
@@ -712,25 +731,17 @@ class App:
             if self.tab == "设置" and i == len(PORTS):
                 self.proxy_field(y, label, focus)
             else:
-                self.field(y, 2, self.w-5, label, fields[i], focus)
+                self.field(y, 2, w-4, label, fields[i], focus)
             y += 3
         if y < self.h-3:
             if self.tab == "设置" and self.w < 52 and not overrides:
                 note = "端口 1–65535 · 保存后重启内核"
-            if self.tab == "订阅" and self.status.get("subscription_saved"):
-                try:
-                    saved = Path(panel.SUB_FILE).read_text(encoding="utf-8").strip()
-                except (OSError, UnicodeError):
-                    saved = "读取失败"
-                space = self.h-3-y
-                if space >= 4:
-                    self.box(y, 2, space-1, self.w-5, "已保存链接", True)
-                    for j, line in enumerate(wrap_cells(saved, self.w-9)[:space-3]):
-                        self.put(y+1+j, 4, line)
-                    y += space-1
-                else:
-                    note = saved
-            self.put(y, 3, note, "dim", end=self.w-2)
+            if lines:
+                self.box(y, 2, len(lines)+2, w-4, "已保存链接", True)
+                for j, line in enumerate(lines):
+                    self.put(y+1+j, 4, line)
+                y += len(lines)+2
+            self.put(y, 3, note, "dim", end=w-1)
 
     def listing(self, items):
         n = len(items)
@@ -745,29 +756,33 @@ class App:
         elif self.tab == "日志":
             info = "日志   r 刷新至末尾"
         title = f"{self.index+bool(n)}/{n}  {info}"
-        self.box(self.start, 0, self.height+2, self.w-1, title, True)
+        w = self.content_width
+        lines = []
         if not n:
             msg = "暂无日志" if self.tab == "日志" else "暂无节点，请检查内核、订阅或筛选条件"
             if self.tab == "节点" and self.active and not self.active["nodes"]:
                 msg = "本组无直属节点，请用 [ ] 切换到其他策略组"
-            for j, part in enumerate(wrap_cells(msg, self.w-5)[:self.height]):
-                self.put(self.start+1+j, 2, part, "dim", end=self.w-3)
+            lines = wrap_cells(msg, w-4)[:self.height]
+        rows = min(self.height, n or len(lines))
+        self.box(self.start, 0, rows+2, w, title, True)
+        if not n:
+            for j, part in enumerate(lines):
+                self.put(self.start+1+j, 2, part, "dim", end=w-2)
+            return
         offset, size = scrollbar(self.top, n, self.height)
-        for line in range(self.height):
+        for line in range(rows):
             y = self.start+1+line
             thumb = offset <= line < offset+size
             if n > self.height:
-                self.put(y, self.w-3, "█" if thumb else "░", "cyan" if thumb else "dim")
+                self.put(y, w-2, "█" if thumb else "░", "cyan" if thumb else "dim")
             i = self.top+line
-            if i >= n:
-                continue
             row = items[i]
             selected = i == self.index
             def write(x, text, color="normal", attr=0):
-                return self.put(y, x, text, color, attr, self.w-3, selected)
+                return self.put(y, x, text, color, attr, w-2, selected)
 
             if selected:
-                write(1, " " * max(0, self.w-4))
+                write(1, " " * max(0, w-3))
                 write(1, "▶", "cyan", BOLD)
             if self.tab == "节点":
                 name = row["name"]
@@ -867,7 +882,7 @@ class App:
         else:
             self.listing(items)
         if self.tab != "状态" or self.h >= 20 and self.w >= 60:
-            self.put(self.h-2, 1, "─" * max(0, self.w-3), "dim")
+            self.put(self.h-2, 1, "─" * max(0, self.content_width-2), "dim")
         hint = "Tab/Shift-Tab 切页 ↑↓/jk 移动 Enter 确认 r 刷新 ? 帮助 q 退出"
         if self.dialog == "搜索" or self.tab == "订阅":
             hint = "Enter 提交 Esc 取消 Backspace 删除"
