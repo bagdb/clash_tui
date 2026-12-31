@@ -555,7 +555,8 @@ DNS_CONFIG = {
     "listen": "127.0.0.1:1053",
     "default-nameserver": ["223.5.5.5", "119.29.29.29"],
     "nameserver": DOH_SERVERS,
-    "proxy-server-nameserver": DOH_SERVERS,
+    "proxy-server-nameserver": ["https://223.5.5.5/dns-query"],
+    "direct-nameserver": ["https://223.5.5.5/dns-query"],
     "respect-rules": True,
 }
 DNS_BLOCK = "\n".join(dump_yaml({"dns": DNS_CONFIG})) + "\n"

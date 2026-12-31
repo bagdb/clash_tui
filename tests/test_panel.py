@@ -61,15 +61,18 @@ class SubscriptionTest(unittest.TestCase):
         lines = config.splitlines()
         self.assertEqual(lines.count("dns:"), 1)
         self.assertIn("  respect-rules: true", lines)
-        for key in ("nameserver", "proxy-server-nameserver"):
+        expected = {
+            "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+            "nameserver": ["https://8.8.8.8/dns-query", "https://1.1.1.1/dns-query"],
+            "proxy-server-nameserver": ["https://223.5.5.5/dns-query"],
+            "direct-nameserver": ["https://223.5.5.5/dns-query"],
+        }
+        for key, servers in expected.items():
             start = lines.index(f"  {key}:") + 1
-            self.assertEqual(lines[start:start + 2], [
-                '    - "https://8.8.8.8/dns-query"',
-                '    - "https://1.1.1.1/dns-query"',
-            ])
-            self.assertFalse(lines[start + 2].startswith("    -"))
-        self.assertIn('  default-nameserver:\n    - "223.5.5.5"\n    - "119.29.29.29"', config)
-        self.assertEqual(config.count("223.5.5.5"), 1)
+            end = start
+            while end < len(lines) and lines[end].startswith("    -"):
+                end += 1
+            self.assertEqual(lines[start:end], [f'    - "{server}"' for server in servers], key)
 
     def test_finalize_replaces_or_adds_dns(self):
         for old in ("", "dns:\n  nameserver:\n    - 192.0.2.1\n"):
