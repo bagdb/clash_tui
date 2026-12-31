@@ -306,13 +306,14 @@ TUN_BLOCK = """tun:
 
 
 def finalize_yaml(text, tun):
-    """保证面板能接管：统一混合端口与控制接口；按模式开关 TUN。"""
+    """保证面板能接管：统一混合端口、控制接口和 DNS；按模式开关 TUN。"""
     text = strip_top_block(text, "tun")
     text = set_top_scalar(text, "mixed-port", str(MIXED_PORT))
     text = set_top_scalar(text, "external-controller", CONTROLLER_ADDR)
     text = set_top_scalar(text, "allow-lan", "false")
+    text = strip_top_block(text, "dns") + DNS_BLOCK
     if tun:
-        text = text.rstrip() + "\n" + TUN_BLOCK
+        text += TUN_BLOCK
     return text
 
 
@@ -470,17 +471,29 @@ def dump_yaml(value, indent=0):
     return lines
 
 
+DOH_SERVERS = ["https://8.8.8.8/dns-query", "https://1.1.1.1/dns-query"]
+DNS_CONFIG = {
+    "enable": True,
+    "ipv6": False,
+    "enhanced-mode": "fake-ip",
+    "fake-ip-range": "198.18.0.1/16",
+    "fake-ip-filter": ["*.lan", "*.local", "localhost.ptlogin2.qq.com"],
+    "listen": "127.0.0.1:1053",
+    "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+    "nameserver": DOH_SERVERS,
+    "proxy-server-nameserver": DOH_SERVERS,
+    "respect-rules": True,
+}
+DNS_BLOCK = "\n".join(dump_yaml({"dns": DNS_CONFIG})) + "\n"
+
+
 def build_config_from_nodes(proxies):
     names = [p["name"] for p in proxies]
     config = {
         "mixed-port": MIXED_PORT, "allow-lan": False, "bind-address": "127.0.0.1",
         "mode": "rule", "log-level": "info", "external-controller": CONTROLLER_ADDR,
         "unified-delay": True, "tcp-concurrent": True,
-        "dns": {"enable": True, "ipv6": False,
-                "default-nameserver": ["223.5.5.5", "119.29.29.29"],
-                "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16",
-                "nameserver": ["223.5.5.5", "119.29.29.29"],
-                "fallback": ["1.1.1.1", "8.8.8.8"]},
+        "dns": DNS_CONFIG,
         "proxies": proxies,
         "proxy-groups": [
             {"name": "🚀 节点选择", "type": "select",

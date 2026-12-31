@@ -56,6 +56,32 @@ print(panel.CONTROLLER)
 
 
 class SubscriptionTest(unittest.TestCase):
+    def assert_dns(self, config):
+        lines = config.splitlines()
+        self.assertEqual(lines.count("dns:"), 1)
+        self.assertIn("  respect-rules: true", lines)
+        for key in ("nameserver", "proxy-server-nameserver"):
+            start = lines.index(f"  {key}:") + 1
+            self.assertEqual(lines[start:start + 2], [
+                '    - "https://8.8.8.8/dns-query"',
+                '    - "https://1.1.1.1/dns-query"',
+            ])
+            self.assertFalse(lines[start + 2].startswith("    -"))
+        self.assertIn('  default-nameserver:\n    - "223.5.5.5"\n    - "119.29.29.29"', config)
+        self.assertEqual(config.count("223.5.5.5"), 1)
+
+    def test_finalize_replaces_or_adds_dns(self):
+        for old in ("", "dns:\n  nameserver:\n    - 192.0.2.1\n"):
+            for tun in (False, True):
+                with self.subTest(old=old, tun=tun):
+                    config = panel.finalize_yaml(old + "proxies: []\n", tun)
+                    self.assert_dns(config)
+                    self.assertNotIn("192.0.2.1", config)
+                    self.assertIn("proxies: []", config)
+
+    def test_node_config_dns(self):
+        self.assert_dns(panel.build_config_from_nodes([{"name": "test"}]))
+
     def test_node_links_to_config(self):
         links = "\n".join([
             "vless://11111111-2222-3333-4444-555555555555@jp.example.com:443"
