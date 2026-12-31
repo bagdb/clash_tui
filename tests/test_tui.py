@@ -532,9 +532,17 @@ class ModeMatrixTest(unittest.TestCase):
         terminal.COLORS, terminal.COLOR_PAIRS = 8, 64
         terminal.color_pair.side_effect = lambda i: i
         styles = tui.palette()
-        for mode, fg, bg in (("normal", terminal.COLOR_BLACK, terminal.COLOR_GREEN),
-                             ("tun", terminal.COLOR_WHITE, terminal.COLOR_RED)):
+        for mode, fg, bg in (("normal", terminal.COLOR_BLACK, terminal.COLOR_YELLOW),
+                             ("tun", terminal.COLOR_WHITE, terminal.COLOR_MAGENTA)):
             terminal.init_pair.assert_any_call(styles[mode + "_badge", False], fg, bg)
+
+    @patch("tui.curses")
+    def test_badges_with_limited_color_pairs(self, terminal):
+        terminal.COLORS, terminal.COLOR_PAIRS = 8, 13
+        terminal.color_pair.side_effect = lambda i: i << 8
+        styles = tui.palette()
+        self.assertEqual(styles["normal_badge", False], styles["yellow", False] | tui.REV)
+        self.assertEqual(styles["tun_badge", False], styles["normal", True])
 
     @patch("panel.core_status", return_value={})
     @patch("tui.palette")

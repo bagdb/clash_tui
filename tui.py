@@ -65,8 +65,8 @@ def palette():
                 break
         # 固定文字和底色，避免反显时文字沿用终端的默认背景色。
         for i, (key, fg, bg) in enumerate((
-                ("normal_badge", curses.COLOR_BLACK, curses.COLOR_GREEN),
-                ("tun_badge", curses.COLOR_WHITE, curses.COLOR_RED)), len(result) + 1):
+                ("normal_badge", curses.COLOR_BLACK, curses.COLOR_YELLOW),
+                ("tun_badge", curses.COLOR_WHITE, curses.COLOR_MAGENTA)), len(result) + 1):
             if i >= curses.COLOR_PAIRS:
                 break
             try:
@@ -74,8 +74,8 @@ def palette():
                 result[key, False] = curses.color_pair(i)
             except curses.error:
                 break
-    result.setdefault(("normal_badge", False), result["green", False] | REV)
-    result.setdefault(("tun_badge", False), result["red", False] | REV)
+    result.setdefault(("normal_badge", False), result["yellow", False] | REV)
+    result.setdefault(("tun_badge", False), result["normal", True])
     return result
 
 
