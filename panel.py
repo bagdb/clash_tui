@@ -89,7 +89,12 @@ def pid_alive(pid):
         return False
     try:
         os.kill(pid, 0)
-        return True
+        # sudo 子进程无法 waitpid 回收原 TUI 的子进程。
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as stat:
+                return not stat.read().rpartition(b") ")[2].startswith(b"Z ")
+        except OSError:
+            return True
     except PermissionError:
         return True
     except ProcessLookupError:
@@ -298,6 +303,7 @@ def sudo_noninteractive(*args):
         if "password" in reason.lower():
             raise SudoPasswordRequired("需要 sudo 密码，请在 TUI 中操作")
         raise RuntimeError(f"sudo {args[0]} 失败：{reason}")
+    return result.stdout
 
 
 def signal_core(pid, sig):
@@ -370,6 +376,40 @@ def start_normal_as(account):
     if result.get("owner") != account.pw_name:
         raise RuntimeError("运行中的内核用户与目录主人不一致")
     return result
+
+
+def sudo_tun(pid=None, owner=None):
+    args = [] if pid is None else [str(pid), owner]
+    try:
+        output = sudo_noninteractive(
+            "/usr/bin/env", f"CLASH_DIR={BASE_DIR}", f"CLASH_MIXED_PORT={MIXED_PORT}",
+            f"CLASH_CONTROLLER_PORT={CONTROLLER_PORT}", sys.executable, "-I",
+            os.path.abspath(__file__), "--start-tun", *args)
+        result = json.loads(output)
+    except (OSError, RuntimeError, ValueError) as error:
+        if pid is None:
+            raise
+        state = "旧内核仍在运行" if pid_alive(pid) else "旧内核已停止"
+        if isinstance(error, SudoPasswordRequired):
+            raise SudoPasswordRequired(f"{state}：{error}") from error
+        raise RuntimeError(f"{state}：{error}") from error
+    if not result.get("ok"):
+        raise RuntimeError(result["message"])
+    return result
+
+
+def root_tun(args):
+    if os.geteuid() != 0:
+        raise RuntimeError("启动 TUN 需要 root")
+    if not args:
+        result = start_core("tun")
+        if result.get("mode") != "tun":
+            raise RuntimeError("已有其他模式的内核在运行，请刷新后确认切换")
+        return result
+    if (len(args) != 2 or not re.fullmatch(r"[1-9][0-9]{0,9}", args[0])
+            or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*[$]?", args[1])):
+        raise ValueError("切换参数无效，旧内核尚未停止")
+    return switch_core("tun", int(args[0]), args[1])
 
 
 def switch_core(mode, pid, owner, target=None):
@@ -1045,3 +1085,10 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--start-normal"]:
         print(json.dumps(start_core("normal")))
     except Exception as error:
         sys.exit(str(error))
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--start-tun"]:
+    try:
+        result = root_tun(sys.argv[2:])
+    except Exception as error:
+        result = {"ok": False, "message": str(error)}
+    print(json.dumps(result))

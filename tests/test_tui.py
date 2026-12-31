@@ -460,3 +460,92 @@ class MeasurementTest(unittest.TestCase):
         self.assertIn("f 会为 甲", app.notice_text)
         app.job.result(timeout=2)
         self.assertEqual([c.args for c in select.call_args_list], [("甲", "0"), ("甲", "8")])
+
+
+class ModeMatrixTest(unittest.TestCase):
+    @patch("panel.project_owner")
+    @patch("panel.core_status", return_value={})
+    @patch("tui.palette")
+    def test_matrix(self, palette, status, owner):
+        for root in (False, True):
+            for current in (None, "normal", "tun"):
+                for index, mode in enumerate(("normal", "tun")):
+                    with self.subTest(root=root, current=current, mode=mode):
+                        app = tui.App(Mock(), Mock())
+                        user = "root" if current == "tun" else "agdb"
+                        app.status = dict(running=bool(current), mode=current, is_root=root,
+                                          pid=123 if current else None, owner=user if current else None)
+                        app.index = index
+                        app.handle("\n")
+                        submit = app.pool.submit
+                        if current and current != mode:
+                            self.assertEqual(app.dialog, "确认")
+                            submit.assert_not_called()
+                            app.handle("y")
+                            if not root and mode == "tun":
+                                submit.assert_called_once_with(tui.panel.sudo_tun, 123, user)
+                            else:
+                                extra = [owner.return_value] if root and mode == "normal" else []
+                                submit.assert_called_once_with(tui.panel.switch_core, mode, 123, user, *extra)
+                        elif not current and not root and mode == "tun":
+                            submit.assert_called_once_with(tui.panel.sudo_tun)
+                            self.assertEqual(app.retry, (tui.panel.sudo_tun, ()))
+                        else:
+                            self.assertFalse(app.dialog)
+                            submit.assert_called_once_with(tui.panel.start_core, mode)
+
+    @patch("tui.palette")
+    @patch("panel.core_status", return_value={})
+    @patch("tui.curses")
+    @patch("panel.pid_alive", return_value=True)
+    @patch("panel.stop_core")
+    @patch("panel.start_core")
+    @patch("panel.subprocess.run")
+    def test_auth(self, run, start, stop, alive, terminal, status, palette):
+        for code in (1, KeyboardInterrupt(), 0):
+            run.reset_mock()
+            run.side_effect = [Mock(returncode=1, stderr="sudo: a password is required"),
+                               code if isinstance(code, KeyboardInterrupt) else Mock(returncode=code),
+                               Mock(returncode=0, stdout='{"ok":true,"message":"已启动"}')]
+            with tui.ThreadPoolExecutor(max_workers=1) as pool:
+                app = tui.App(Mock(), pool)
+                app.status = dict(running=True, mode="normal", pid=123, owner="agdb", is_root=False)
+                app.index = 1
+                app.handle("\n")
+                app.handle("y")
+                app.job.exception(timeout=2)
+                app.poll()
+                self.assertEqual(run.call_args_list[1].args[0], ["sudo", "-v"])
+                if code:
+                    self.assertIn("旧内核尚未停止", app.failure)
+                    self.assertEqual(run.call_count, 2)
+                else:
+                    app.job.result(timeout=2)
+                    app.poll()
+                    self.assertEqual(run.call_args_list[0], run.call_args_list[2])
+                    self.assertFalse(app.failure)
+                stop.assert_not_called()
+                start.assert_not_called()
+
+    @patch("tui.curses")
+    def test_badges(self, terminal):
+        terminal.COLORS, terminal.COLOR_PAIRS = 8, 64
+        terminal.color_pair.side_effect = lambda i: i
+        styles = tui.palette()
+        for mode, fg, bg in (("normal", terminal.COLOR_BLACK, terminal.COLOR_GREEN),
+                             ("tun", terminal.COLOR_WHITE, terminal.COLOR_RED)):
+            terminal.init_pair.assert_any_call(styles[mode + "_badge", False], fg, bg)
+
+    @patch("panel.core_status", return_value={})
+    @patch("tui.palette")
+    def test_header_badges(self, palette, status):
+        app = tui.App(Mock(), Mock())
+        app.start = 2
+        for mode, owner, label in (("normal", "agdb", "普通"), ("tun", "root", "TUN")):
+            app.status = dict(running=True, pid=123, mode=mode, owner=owner)
+            with patch.object(app, "put", return_value=1) as put:
+                app.header("rule")
+                self.assertEqual(put.call_args_list[1].args[2:],
+                                 (" 运行中 ", "green", tui.BOLD | tui.REV))
+                self.assertEqual(put.call_args_list[2].args[2:],
+                                 (f" {label}（{owner}） ", mode + "_badge", tui.BOLD))

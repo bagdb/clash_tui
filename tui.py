@@ -63,6 +63,19 @@ def palette():
                 result[key, selected] = curses.color_pair(i) | (DIM if key == "dim" else 0)
             except curses.error:
                 break
+        # 固定文字和底色，避免反显时文字沿用终端的默认背景色。
+        for i, (key, fg, bg) in enumerate((
+                ("normal_badge", curses.COLOR_BLACK, curses.COLOR_GREEN),
+                ("tun_badge", curses.COLOR_WHITE, curses.COLOR_RED)), len(result) + 1):
+            if i >= curses.COLOR_PAIRS:
+                break
+            try:
+                curses.init_pair(i, fg, bg)
+                result[key, False] = curses.color_pair(i)
+            except curses.error:
+                break
+    result.setdefault(("normal_badge", False), result["green", False] | REV)
+    result.setdefault(("tun_badge", False), result["red", False] | REV)
     return result
 
 
@@ -331,7 +344,9 @@ class App:
         return False
 
     def submit(self, func, *args):
-        self.retry = (func, args) if func in (panel.stop_core, panel.clean_runtime, panel.restart_core, panel.switch_core) else None
+        retryable = (panel.stop_core, panel.clean_runtime, panel.restart_core,
+                     panel.switch_core, panel.sudo_tun)
+        self.retry = (func, args) if func in retryable else None
         self.job = self.pool.submit(func, *args)
         if not self.measurement:
             self.message = "处理中…"
@@ -345,11 +360,14 @@ class App:
         # poll 只在主线程执行。每次操作最多交互验证一次。
         func, args = self.retry
         self.retry = None
-        prefix = "旧内核尚未停止，" if func is panel.switch_core else ""
+        switching = func is panel.switch_core or (func is panel.sudo_tun and args)
+        prefix = "旧内核尚未停止，" if switching else ""
         try:
             with self.suspended():
                 if subprocess.run(["sudo", "-v"]).returncode:
                     raise RuntimeError(prefix + "sudo 验证失败")
+        except OSError as error:
+            raise RuntimeError(prefix + f"sudo 验证失败：{error}") from error
         except KeyboardInterrupt:
             raise RuntimeError(prefix + "已取消 sudo 验证") from None
         self.job = self.pool.submit(func, *args)
@@ -541,7 +559,8 @@ class App:
         x = self.put(0, x, f" {state} ", color, BOLD | REV)
         if s["running"] or s.get("abnormal"):
             kind = {"tun": "TUN", "normal": "普通"}.get(s["mode"], "未知模式")
-            x = self.put(0, x+1, f" {kind}（{s.get('owner') or '未知'}） ", "yellow", BOLD | REV)
+            badge = {"normal": "normal_badge", "tun": "tun_badge"}.get(s["mode"], "yellow")
+            x = self.put(0, x+1, f" {kind}（{s.get('owner') or '未知'}） ", badge, BOLD if badge != "yellow" else BOLD | REV)
         for label, value in (("模式", mode), ("PID", s["pid"] or "—"),
                              ("端口", s.get("port", panel.MIXED_PORT))):
             x = self.put(0, x+1, label+" ", "dim")
@@ -743,7 +762,10 @@ class App:
             switch, self.pending_switch = self.pending_switch, None
             if raw == "y":
                 if switch:
-                    self.submit(panel.switch_core, *switch)
+                    if switch[0] == "tun" and not self.status.get("is_root"):
+                        self.submit(panel.sudo_tun, *switch[1:])
+                    else:
+                        self.submit(panel.switch_core, *switch)
                 else:
                     self.submit(panel.clean_runtime)
         elif key == "enter":
@@ -773,8 +795,8 @@ class App:
                     owner = status.get("owner")
                     root = status.get("is_root")
                     current = status.get("mode")
-                    if status.get("running") and (
-                        (mode == "tun" and root and current == "normal" and owner and owner != "root")
+                    if (status.get("running") or status.get("abnormal")) and (
+                        (mode == "tun" and current == "normal" and owner)
                         or (mode == "normal" and current == "tun" and owner == "root")
                     ):
                         switch = (mode, status["pid"], owner)
@@ -787,6 +809,8 @@ class App:
                         self.pending_switch = switch
                         self.dialog = "确认"
                         self.popup_start = time.monotonic()
+                    elif mode == "tun" and not root and not status.get("pid"):
+                        self.submit(panel.sudo_tun)
                     else:
                         self.submit(panel.start_core, mode)
                 else:

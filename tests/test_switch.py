@@ -75,3 +75,50 @@ class SwitchTest(unittest.TestCase):
         stop.assert_not_called()
         panel.switch_core("normal", 123, "root", lookup.return_value)
         start.assert_called_once_with("normal")
+
+
+class ElevatedTunTest(unittest.TestCase):
+    @patch("panel.stop_core")
+    @patch("panel.start_core", return_value={"ok": True, "mode": "tun", "owner": "root"})
+    @patch("panel.subprocess.run")
+    def test_root_helper(self, run, start, stop):
+        import json
+        from types import SimpleNamespace
+
+        events = []
+        stop.side_effect = lambda **kw: events.append(("stop", panel.os.geteuid(), kw["expected"]))
+        start.side_effect = lambda mode: events.append((mode, panel.os.geteuid())) or start.return_value
+
+        def execute(command, **kwargs):
+            self.assertEqual(command[:3], ["sudo", "-n", "/usr/bin/env"])
+            self.assertEqual(command[6:10], [panel.sys.executable, "-I",
+                             panel.os.path.abspath(panel.__file__), "--start-tun"])
+            self.assertFalse(kwargs.get("shell"))
+            with patch("panel.os.geteuid", return_value=0):
+                result = panel.root_tun(command[10:])
+            return SimpleNamespace(returncode=0, stdout=json.dumps(result))
+
+        run.side_effect = execute
+        with patch("panel.os.geteuid", return_value=1001):
+            self.assertEqual(panel.sudo_tun()["owner"], "root")
+            panel.sudo_tun(123, "agdb")
+        self.assertEqual(events, [("tun", 0), ("stop", 0, (123, "agdb", "normal")), ("tun", 0)])
+
+    @patch("panel.switch_core")
+    @patch("panel.start_core")
+    def test_reject_arguments(self, start, switch):
+        with patch("panel.os.geteuid", return_value=1001), self.assertRaises(RuntimeError):
+            panel.root_tun([])
+        with patch("panel.os.geteuid", return_value=0):
+            for args in (["1"], ["-2", "agdb"], ["0", "root"], ["123", "a;id"],
+                         ["123", "agdb", "normal"]):
+                with self.assertRaises(ValueError):
+                    panel.root_tun(args)
+        switch.assert_not_called()
+        start.assert_not_called()
+
+    @patch("panel.os.kill")
+    def test_zombie(self, kill):
+        from unittest.mock import mock_open
+        with patch("builtins.open", mock_open(read_data=b"123 (clash) Z 1")):
+            self.assertFalse(panel.pid_alive(123))
