@@ -274,9 +274,9 @@ class PortTest(unittest.TestCase):
                 app.handle("\n")
                 self.assertEqual(app.job.result(timeout=2)["enabled"], enabled)
                 app.poll()
-                if enabled:
-                    self.assertIn("新开终端标签页 git/curl 自动走代理", app.notice_text)
-                    self.assertIn("当前终端执行 source ~/.bashrc", app.notice_text)
+                self.assertIn("已开启" if enabled else "已关闭", app.notice_text)
+                self.assertIn("clash-tui 退出自动生效", app.notice_text)
+                self.assertIn("./tui.sh 新标签页或 unset 后 source ~/.bashrc", app.notice_text)
                 self.assertEqual(self.run_command.call_count, count)
                 app.handle("t")
                 self.assertEqual(self.run_command.call_count, count + 1)

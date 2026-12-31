@@ -4,14 +4,28 @@
 
 ```bash
 ./setup.sh
-./tui.sh
+source ~/.bashrc
+clash-tui
 ```
 
 安装使用预置的 Linux amd64 内核和 Geo 数据，离线生成默认直连配置。首次进入后按两次 Tab 到「订阅」，直接输入链接后按 Enter 提交，或按 ↓ 选择本地文件路径框导入。返回「状态」启动普通代理。如需 TUN，请用 `sudo ./tui.sh`。root 启动 TUN 后，普通用户可在 TUI 查看运行模式和启动用户，有 sudo 权限时按提示输入 sudo 密码即可停止。混合代理端口默认为 `7890`，控制接口为 `127.0.0.1:9090`。
 
+## Bash 集成
+
+`./setup.sh` 会把 `clash-tui` 函数写入当前用户的 `~/.bashrc`。首次执行一次 `source ~/.bashrc` 或新开 Bash 终端，之后在任意目录运行 `clash-tui` 即可。已有安装或移动项目后，可在项目根目录运行 `./setup.sh --shell-only` 更新绝对路径，再重新加载一次。重复安装只更新 `clash_tui shell integration` 托管段。
+
+函数将所有参数原样传给 `tui.sh`。每次退出 TUI 时，函数会清除当前 Bash 的八个代理变量，再加载整个 `~/.bashrc`。若该文件另有代理设置，也会重新执行。TUI 失败时优先返回其退出码，成功时返回加载 `~/.bashrc` 的状态码。
+
 ## 系统代理
 
-先启动普通代理，在「设置」用 ↓ 选中「系统代理」，按 Enter 或 ←/→ 切换。TUI 开启系统代理时会尝试自动新建 tmux 窗口，普通 SSH 会话请在客户端手动新开标签页连接同一用户，或退出 TUI 后执行 `source ~/.bashrc` 让当前 Bash 立即生效。无论开关状态如何，在该行按 `t` 都可打开代理终端（优先新建 tmux 窗口，否则挂起 TUI 启动 Bash，输入 `exit` 返回）。网页面板也可切换。开关作用于运行面板的用户，root 运行时修改 root 的家目录。普通用户无需 root，也无需开启 TUN。
+先启动普通代理，在「设置」用 ↓ 选中「系统代理」，按 Enter 或 ←/→ 切换。**用 `clash-tui` 启动时，退出后开关立即在当前 Bash 生效。** 直接运行 `./tui.sh` 时，请新开标签页，或退出后在原 Bash 执行以下命令。关闭时需要先清掉旧值，单独加载配置不会删除它们。
+
+```bash
+unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+source ~/.bashrc
+```
+
+TUI 开启系统代理时会尝试自动新建 tmux 窗口。无论开关状态如何，在该行按 `t` 都可打开代理终端（优先新建 tmux 窗口，否则挂起 TUI 启动 Bash，输入 `exit` 返回）。网页面板也可切换。开关作用于运行面板的用户，root 运行时修改 root 的家目录。普通用户无需 root，也无需开启 TUN。
 
 开关在 `~/.bashrc` 中管理大小写两套 `http_proxy`、`https_proxy`、`all_proxy` 和 `no_proxy`，指向本机混合端口，绕过 localhost 和 127.0.0.1。开启、关闭或保存新端口后，**新开读取该文件的 Bash 终端生效**，已有进程保留原环境。curl、Git、pip、Codex 等工具是否走代理取决于其环境变量支持和自身配置。内核停止时，代理请求可能失败。与通过虚拟网卡接管流量的 TUN 不同，此开关无法接管忽略代理变量的程序。
 

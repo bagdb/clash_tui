@@ -9,24 +9,84 @@
 #   ./setup.sh              安装内核+Geo+生成面板令牌+默认配置
 #   ./setup.sh --start      安装后直接启动面板
 #   ./setup.sh --systemd    额外安装 systemd 服务（需 root，面板开机自启）
+#   ./setup.sh --shell-only  仅安装或更新当前用户的 Bash 函数
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$PROJECT_DIR"
 START_PANEL=0
 INSTALL_SYSTEMD=0
+SHELL_ONLY=0
 for arg in "$@"; do
   case "$arg" in
+    --shell-only) SHELL_ONLY=1 ;;
     --start) START_PANEL=1 ;;
     --systemd) INSTALL_SYSTEMD=1 ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
-    *) echo "未知参数: $arg（支持 --start / --systemd）" >&2; exit 1 ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    *) echo "未知参数: $arg（支持 --start / --systemd / --shell-only）" >&2; exit 1 ;;
   esac
 done
 
 fail() { echo "✗ $*" >&2; exit 1; }
 
 command -v python3 >/dev/null 2>&1 || fail "未找到 python3（面板与配置处理需要它，系统自带即可，无需 pip 装包）"
+install_shell_integration() {
+  python3 - "$PROJECT_DIR/tui.sh" <<'PY'
+import os
+from pathlib import Path
+import re
+import shlex
+import sys
+import tempfile
+
+rc = (Path.home() / ".bashrc").resolve()
+before = rc.read_bytes() if rc.exists() else b""
+start = b"# >>> clash_tui shell integration >>>"
+end = b"# <<< clash_tui shell integration <<<"
+pattern = re.compile(rb"^" + start + rb"\r?\n.*?^" + end + rb"(?:\r?\n|\Z)", re.M | re.S)
+blocks = list(pattern.finditer(before))
+if any(before.splitlines().count(marker) != len(blocks) for marker in (start, end)):
+    sys.exit("~/.bashrc shell 集成标记不完整，请检查")
+
+function = r'''
+clash-tui() {
+    local clash_tui_status=0 clash_rc_status=0
+    %s "$@" || clash_tui_status=$?
+    unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+    set --
+    source ~/.bashrc || clash_rc_status=$?
+    return "$((clash_tui_status ? clash_tui_status : clash_rc_status))"
+}
+''' % shlex.quote(sys.argv[1])
+managed = start + os.fsencode(function) + end + b"\n"
+data = before
+for block in reversed(blocks):
+    replacement = managed if block is blocks[0] else b""
+    data = data[:block.start()] + replacement + data[block.end():]
+if not blocks:
+    if data and not data.endswith(b"\n"):
+        data += b"\n"
+    data += managed
+if data != before:
+    with tempfile.NamedTemporaryFile(dir=rc.parent, delete=False) as tmp:
+        try:
+            tmp.write(data)
+            tmp.flush()
+            if rc.exists():
+                os.fchmod(tmp.fileno(), rc.stat().st_mode & 0o777)
+            os.replace(tmp.name, rc)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+PY
+  echo '已安装 clash-tui。首次使用或项目移动后，请执行 source ~/.bashrc 或新开 Bash 终端。'
+}
+
+if [[ "$SHELL_ONLY" -eq 1 ]]; then
+  [[ "$#" -eq 1 ]] || fail "--shell-only 请单独使用"
+  install_shell_integration
+  exit 0
+fi
+
 command -v gzip >/dev/null 2>&1 || fail "未找到 gzip（解压预置内核需要它）"
 
 # 与面板共用端口解析，校验失败时不生成运行文件。
@@ -149,6 +209,8 @@ UNIT
   systemctl enable --now clash-panel.service
   echo "✓ systemd 服务 clash-panel 已启用（面板以 root 运行，可直接开 TUN）"
 fi
+
+install_shell_integration
 
 TOKEN="$(cat ./panel.token)"
 echo

@@ -6,4 +6,4 @@ if [[ ! -x "$base/clash" || ! -s "$base/config.yaml" || ! -s "$base/config-tun.y
     echo "缺少可执行内核或配置，请先运行 ./setup.sh" >&2
     exit 1
 fi
-exec python3 tui.py
+exec python3 tui.py "$@"

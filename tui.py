@@ -442,9 +442,10 @@ class App:
                     self.notice(f"已切换 {group} -> {name}（测速{'已结束' if measured else '继续中'}{suffix}）")
                 else:
                     self.notify(result["message"])
-                    if result.get("enabled") and result.get("ok"):
-                        self.notice("已开启，新开终端标签页 git/curl 自动走代理，当前终端执行 source ~/.bashrc", seconds=8)
-                        if os.environ.get("TMUX"):
+                    if "enabled" in result and result.get("ok"):
+                        state = "已开启" if result["enabled"] else "已关闭"
+                        self.notice(f"{state}，clash-tui 退出自动生效，./tui.sh 新标签页或 unset 后 source ~/.bashrc", seconds=8)
+                        if result["enabled"] and os.environ.get("TMUX"):
                             self.proxy_terminal(tmux_only=True)
                 if self.submitted_field and message_level(result["message"]) != "red":
                     i, value = self.submitted_field
