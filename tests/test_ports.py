@@ -217,8 +217,11 @@ class PortTest(unittest.TestCase):
             badge = curses.COLOR_GREEN | tui.BOLD if enabled else tui.DIM
             screen.addstr.assert_any_call(11, 4, " 开 " if enabled else " 关 ", badge | tui.REV)
             screen.addstr.assert_any_call(11, 8, " · 8123 · ", 0)
-            screen.addstr.assert_any_call(11, 18, " t ", curses.COLOR_CYAN | tui.BOLD | tui.REV)
-            screen.addstr.assert_any_call(11, 21, " 打开代理终端", 0)
+            screen.addstr.assert_any_call(11, 18, " t " if enabled else " Enter ", curses.COLOR_CYAN | tui.BOLD | tui.REV)
+            if enabled:
+                screen.addstr.assert_any_call(11, 21, " 打开代理终端", 0)
+            else:
+                screen.addstr.assert_any_call(11, 25, " 开启后新标签页自动走代理", 0)
 
     @patch("curses.has_colors", return_value=False)
     @patch("panel.system_proxy_status", return_value=dict(enabled=True, root=True, port=7890))
@@ -252,7 +255,7 @@ class PortTest(unittest.TestCase):
 
         os.environ["TMUX"] = tmux
         mock("tui.palette")
-        mock("panel.core_status", return_value={})
+        mock("panel.core_status", return_value={"running": False})
         mock("builtins.print")
         self.save = mock("curses.def_prog_mode")
         self.end = mock("curses.endwin")
@@ -267,14 +270,16 @@ class PortTest(unittest.TestCase):
         panel.use_ports(8123, 9090)
         with tui.ThreadPoolExecutor(max_workers=1) as pool:
             app.pool = pool
-            for enabled in (True, False):
+            for count, enabled in enumerate((True, False)):
                 app.handle("\n")
                 self.assertEqual(app.job.result(timeout=2)["enabled"], enabled)
                 app.poll()
                 if enabled:
-                    self.assertIn("t 打开代理终端", app.notice_text)
+                    self.assertIn("新开终端标签页 git/curl 自动走代理", app.notice_text)
+                    self.assertIn("当前终端执行 source ~/.bashrc", app.notice_text)
+                self.assertEqual(self.run_command.call_count, count)
                 app.handle("t")
-                self.run_command.assert_called_once()
+                self.assertEqual(self.run_command.call_count, count + 1)
         args, kwargs = self.run_command.call_args
         self.assertEqual(args[0], ["bash", "-i"])
         self.assertEqual(kwargs["cwd"], str(self.base))
@@ -284,10 +289,26 @@ class PortTest(unittest.TestCase):
                             ("no_proxy", "localhost,127.0.0.1")):
             for key in (name, name.upper()):
                 self.assertEqual(kwargs["env"][key], value)
-        self.save.assert_called_once()
-        self.end.assert_called_once()
-        self.restore.assert_called_once()
-        app.screen.refresh.assert_called_once()
+        for call in (self.save, self.end, self.restore, app.screen.refresh):
+            self.assertEqual(call.call_count, 2)
+        self.assertFalse(panel.system_proxy_status()["enabled"])
+
+    def test_enable_opens_tmux_only(self):
+        app = self.terminal_app("session")
+        with tui.ThreadPoolExecutor(max_workers=1) as pool:
+            app.pool = pool
+            for code in (0, 1):
+                self.run_command.reset_mock()
+                self.run_command.return_value.returncode = code
+                for enabled in (True, False):
+                    app.handle("\n")
+                    self.assertEqual(app.job.result(timeout=2)["enabled"], enabled)
+                    app.poll()
+                    self.run_command.assert_called_once()
+                    command = self.run_command.call_args[0][0]
+                    self.assertEqual(command[:2], ["tmux", "new-window"])
+                    self.assertIn("http_proxy=http://127.0.0.1:7890", command)
+                    self.save.assert_not_called()
 
     def test_terminal_tmux(self):
         app = self.terminal_app("session")

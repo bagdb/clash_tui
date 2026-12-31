@@ -319,9 +319,9 @@ class App:
         else:
             self.message = message
 
-    def notice(self, text):
+    def notice(self, text, seconds=2):
         self.notice_text = text
-        self.notice_until = time.monotonic() + 2
+        self.notice_until = time.monotonic() + seconds
 
     def busy(self):
         if self.measurement or self.job:
@@ -362,7 +362,7 @@ class App:
             curses.reset_prog_mode()
             self.screen.refresh()
 
-    def proxy_terminal(self):
+    def proxy_terminal(self, *, tmux_only=False):
         home = str(Path.home())
         env = panel.proxy_environment(panel.MIXED_PORT)
         tip = f"已设置代理 {env['http_proxy']}，输入 exit 返回 TUI。"
@@ -376,6 +376,8 @@ class App:
                     return
             except OSError:
                 pass
+        if tmux_only:
+            return
         try:
             with self.suspended():
                 print(tip, flush=True)
@@ -441,7 +443,9 @@ class App:
                 else:
                     self.notify(result["message"])
                     if result.get("enabled") and result.get("ok"):
-                        self.notice("系统代理已开启，按 t 打开代理终端")
+                        self.notice("已开启，新开终端标签页 git/curl 自动走代理，当前终端执行 source ~/.bashrc", seconds=8)
+                        if os.environ.get("TMUX"):
+                            self.proxy_terminal(tmux_only=True)
                 if self.submitted_field and message_level(result["message"]) != "red":
                     i, value = self.submitted_field
                     if self.fields[i] == value:
@@ -519,8 +523,8 @@ class App:
         x = self.put(y+1, 4, " 开 " if enabled else " 关 ",
                      "green" if enabled else "dim", BOLD | REV if enabled else REV, end)
         x = self.put(y+1, x, f" · {proxy['port'] or panel.MIXED_PORT} · ", end=end)
-        x = self.put(y+1, x, " t ", "cyan", BOLD | REV, end)
-        x = self.put(y+1, x, " 打开代理终端", end=end)
+        x = self.put(y+1, x, " t " if enabled else " Enter ", "cyan", BOLD | REV, end)
+        x = self.put(y+1, x, " 打开代理终端" if enabled else " 开启后新标签页自动走代理", end=end)
         self.put(y+1, x, f" · {user}", "dim", end=end)
 
     def header(self, mode):
@@ -790,13 +794,10 @@ class App:
         elif i == len(PORTS):
             if key in ("enter", "left", "right", "t"):
                 try:
-                    enabled = panel.system_proxy_status()["enabled"]
-                    if key != "t":
-                        self.submit(panel.set_system_proxy, not enabled)
-                    elif enabled:
+                    if key == "t":
                         self.proxy_terminal()
                     else:
-                        self.notice("请先开启系统代理")
+                        self.submit(panel.set_system_proxy, not panel.system_proxy_status()["enabled"])
                 except (OSError, RuntimeError, curses.error) as error:
                     self.notify(f"失败：{error}")
         elif key == "enter":
