@@ -1,4 +1,5 @@
 """Clash/Mihomo 全屏终端面板。只有主线程访问 curses。"""
+from contextlib import contextmanager
 import curses
 import os
 import queue
@@ -342,18 +343,48 @@ class App:
         # poll 只在主线程执行。每次操作最多交互验证一次。
         func, args = self.retry
         self.retry = None
+        try:
+            with self.suspended():
+                if subprocess.run(["sudo", "-v"]).returncode:
+                    raise RuntimeError("sudo 验证失败")
+        except KeyboardInterrupt:
+            raise RuntimeError("已取消 sudo 验证") from None
+        self.job = self.pool.submit(func, *args)
+        return None
+
+    @contextmanager
+    def suspended(self):
         curses.def_prog_mode()
         try:
             curses.endwin()
-            if subprocess.run(["sudo", "-v"]).returncode:
-                raise RuntimeError("sudo 验证失败")
-        except KeyboardInterrupt:
-            raise RuntimeError("已取消 sudo 验证") from None
+            yield
         finally:
             curses.reset_prog_mode()
             self.screen.refresh()
-        self.job = self.pool.submit(func, *args)
-        return None
+
+    def proxy_terminal(self):
+        home = str(Path.home())
+        env = panel.proxy_environment(panel.MIXED_PORT)
+        tip = f"已设置代理 {env['http_proxy']}，输入 exit 返回 TUI。"
+        if os.environ.get("TMUX"):
+            # tmux 服务端可能保留旧环境，直接传给新窗口中的 env。
+            command = ["tmux", "new-window", "-c", home, "env",
+                       *(f"{key}={value}" for key, value in env.items()),
+                       "bash", "-c", 'echo "$1" && exec bash -i', "bash", tip]
+            try:
+                if subprocess.run(command, capture_output=True).returncode == 0:
+                    return
+            except OSError:
+                pass
+        try:
+            with self.suspended():
+                print(tip, flush=True)
+                subprocess.run(["bash", "-i"], cwd=home, env={**os.environ, **env})
+        except KeyboardInterrupt:
+            self.notice("已退出代理终端")
+        finally:
+            self.refresh = None
+            self.due = 0
 
     def test_sites(self, sites):
         for name, url in sites:
@@ -409,6 +440,8 @@ class App:
                     self.notice(f"已切换 {group} -> {name}（测速{'已结束' if measured else '继续中'}{suffix}）")
                 else:
                     self.notify(result["message"])
+                    if result.get("enabled") and result.get("ok"):
+                        self.notice("系统代理已开启，按 t 打开代理终端")
                 if self.submitted_field and message_level(result["message"]) != "red":
                     i, value = self.submitted_field
                     if self.fields[i] == value:
@@ -439,7 +472,7 @@ class App:
             self.refresh = self.pool.submit(snapshot)
 
     def items(self):
-        return {"状态": ACTIONS, "订阅": SUBS, "设置": PORTS, "节点": self.rows, "测试": SITES, "日志": self.logs}[self.tab]
+        return {"状态": ACTIONS, "订阅": SUBS, "设置": PORTS + ("系统代理",), "节点": self.rows, "测试": SITES, "日志": self.logs}[self.tab]
 
     def put(self, y, x, line, color="normal", attr=0, end=None, selected=False):
         limit = min(self.w - 1, end if end is not None else self.w)
@@ -508,9 +541,20 @@ class App:
             note = "本地导入后，运行中的内核需手动重启"
         self.box(self.start, 0, self.h-self.start-2, self.w-1, title, True)
         y = self.start+1
+        compact = self.h-self.start < (11 if self.tab == "设置" else 10)
         for i, label in enumerate(self.items()):
             focus = i == self.index
-            if self.h-self.start < 10 and not focus:
+            if compact and not focus:
+                continue
+            if self.tab == "设置" and i == len(PORTS):
+                try:
+                    proxy = panel.system_proxy_status()
+                    user = "root" if proxy["root"] else proxy["home"]
+                    value = f"{'开' if proxy['enabled'] else '关'} · {proxy['port'] or panel.MIXED_PORT} · {'t 打开代理终端' if proxy['enabled'] else '新开终端生效'} · {user}"
+                except (OSError, RuntimeError):
+                    value = "读取失败"
+                self.put(y, 3, f"{label}  {value}", "cyan", REV if focus else 0, end=self.w-2)
+                y += 1
                 continue
             self.field(y, 2, self.w-5, label, fields[i], focus)
             y += 3
@@ -633,7 +677,8 @@ class App:
                 else:
                     hint += " ↑↓ 换框"
         elif self.tab == "设置":
-            hint = "↑↓ 选框 输入替换 Backspace 删除 Enter 保存 Esc 恢复 Tab 切页 ? 帮助 q 退出"
+            hint = ("Enter/←→ 切换系统代理  t 打开代理终端  ↑↓ 选择  Tab 切页"
+                    if self.index == len(PORTS) else "↑↓ 选择 Enter 保存端口 Esc 恢复端口 Tab 切页")
         elif self.tab == "节点":
             hint = "/ 搜索 [] 切组 ←→ 地区 t 测速 f 最快 g/G 首尾 Tab 切页 ? 帮助 q 退出"
         elif self.tab == "测试":
@@ -724,9 +769,21 @@ class App:
         if key == "esc":
             self.reset_ports()
         elif key in ("up", "down", "next", "prev"):
-            self.index = int(key in ("down", "next"))
+            self.index = max(0, min(len(PORTS), i + (1 if key in ("down", "next") else -1)))
         elif self.busy():
             return
+        elif i == len(PORTS):
+            if key in ("enter", "left", "right", "t"):
+                try:
+                    enabled = panel.system_proxy_status()["enabled"]
+                    if key != "t":
+                        self.submit(panel.set_system_proxy, not enabled)
+                    elif enabled:
+                        self.proxy_terminal()
+                    else:
+                        self.notice("请先开启系统代理")
+                except (OSError, RuntimeError, curses.error) as error:
+                    self.notify(f"失败：{error}")
         elif key == "enter":
             self.submit(panel.set_ports, *self.ports)
         elif key == "erase" or isinstance(raw, str) and raw.isprintable():

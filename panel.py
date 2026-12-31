@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 from pathlib import Path
 import urllib.error
 import urllib.parse
@@ -763,15 +764,113 @@ def test_delays(names, timeout_ms=5000):
 
 
 # ---------------------------------------------------------------- 共享操作
-def write_private(path, data):
+def write_private(path, data, mode=None):
     tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     try:
         with tmp:
             tmp.write(data)
+            if mode is not None:
+                os.fchmod(tmp.fileno(), mode)
         os.replace(tmp.name, path)
     except BaseException:
         os.unlink(tmp.name)
         raise
+
+
+PROXY_START = b"# >>> clash_tui system proxy >>>"
+PROXY_END = b"# <<< clash_tui system proxy <<<"
+PROXY_BLOCK = re.compile(rb"^" + PROXY_START + rb"\r?\n.*?^" + PROXY_END + rb"(?:\r?\n|\Z)", re.M | re.S)
+PROXY_SEPARATOR = b"# clash_tui added preceding newline\n"
+PROXY_LOCK = threading.Lock()
+
+
+def read_optional(path):
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def system_proxy_status(home=None):
+    home = Path(home) if home is not None else Path.home()
+    block = PROXY_BLOCK.search(read_optional(home / ".bashrc") or b"")
+    port = block and re.search(rb"(?m)^export http_proxy=http://127\.0\.0\.1:([0-9]{1,5})\r?$", block[0])
+    return {"enabled": bool(block), "port": int(port[1]) if port else None,
+            "home": str(home), "root": os.geteuid() == 0}
+
+
+def proxy_environment(port):
+    http = f"http://127.0.0.1:{port}"
+    values = {"http_proxy": http, "https_proxy": http,
+              "all_proxy": f"socks5h://127.0.0.1:{port}", "no_proxy": "localhost,127.0.0.1"}
+    return {key: value for name, value in values.items() for key in (name, name.upper())}
+
+
+def proxy_changes(home, enabled, port):
+    bash = (home / ".bashrc").resolve()
+    apt = home / ".config/apt/apt.conf.d/99clash-tui-proxy.conf"
+    before = read_optional(bash)
+    data = before or b""
+    blocks = list(PROXY_BLOCK.finditer(data))
+    for marker in (PROXY_START, PROXY_END):
+        if data.splitlines().count(marker) != len(blocks):
+            raise ValueError("~/.bashrc 系统代理标记不完整，请检查")
+    values = proxy_environment(port)
+    http = values["http_proxy"]
+    exports = "".join(f"export {key}={value}\n" for key, value in values.items()).encode()
+
+    def managed(separator):
+        return PROXY_START + b"\n" + separator + exports + PROXY_END + b"\n"
+
+    for block in reversed(blocks):
+        start = block.start()
+        separator = PROXY_SEPARATOR if PROXY_SEPARATOR in block[0] else b""
+        replacement = managed(separator) if enabled and block is blocks[0] else b""
+        if not replacement and separator and start and block.end() == len(data):
+            start -= 1
+        data = data[:start] + replacement + data[block.end():]
+    if enabled and not blocks:
+        if data and not data.endswith(b"\n"):
+            data += b"\n" + managed(PROXY_SEPARATOR)
+        else:
+            data += managed(b"")
+
+    conf = None
+    if enabled:
+        apt.parent.mkdir(parents=True, exist_ok=True)
+        conf = "".join(f'Acquire::{scheme}::Proxy "{http}";\n' for scheme in ("http", "https")).encode()
+    changes = {apt: (read_optional(apt), conf)}
+    if data != (before or b""):
+        changes[bash] = before, data
+    return changes
+
+
+def apply_file(path, data):
+    if data is None:
+        path.unlink(missing_ok=True)
+    else:
+        mode = path.stat().st_mode & 0o7777 if path.exists() else None
+        write_private(path, data, mode)
+
+
+def set_system_proxy(enabled, home=None):
+    if not isinstance(enabled, bool):
+        raise ValueError("enabled 必须为布尔值")
+    home = Path(home) if home is not None else Path.home()
+    with PROXY_LOCK:
+        changes = proxy_changes(home, enabled, MIXED_PORT)
+        written = []
+        try:
+            for path, (before, after) in changes.items():
+                if before != after:
+                    apply_file(path, after)
+                    written.append(path)
+        except OSError:
+            for path in reversed(written):
+                apply_file(path, changes[path][0])
+            raise
+        return {"ok": True, **system_proxy_status(home),
+                "message": f"系统代理已{'开启' if enabled else '关闭'}，新开终端生效"}
 
 
 def port_config(data, mixed, controller):
@@ -779,7 +878,12 @@ def port_config(data, mixed, controller):
     return set_top_scalar(text, "external-controller", f"127.0.0.1:{controller}").encode()
 
 
-def set_ports(mixed, controller):
+def set_ports(mixed, controller, home=None):
+    with PROXY_LOCK:
+        return _set_ports(mixed, controller, Path(home) if home is not None else Path.home())
+
+
+def _set_ports(mixed, controller, home):
     mixed = parse_port(mixed, "混合代理端口")
     controller = parse_port(controller, "控制端口")
     if mixed == controller:
@@ -804,12 +908,20 @@ def set_ports(mixed, controller):
             changes[path] = before, port_config(before, *new)
     changes[settings] = (settings.read_bytes() if settings.exists() else None), data
 
+    proxy_files = {}
+    if system_proxy_status(home)["enabled"]:
+        proxy_files = proxy_changes(home, True, new[0])
+        changes.update(proxy_files)
+
     written = []
     restarting = False
     mode = status.get("mode") or "normal"
     try:
         for path, (before, after) in changes.items():
-            write_private(path, after)
+            if path in proxy_files:
+                apply_file(path, after)
+            else:
+                write_private(path, after)
             written.append(path)
         use_ports(*new)
         if running and new != old:
@@ -821,10 +933,7 @@ def set_ports(mixed, controller):
         for path in reversed(written):
             try:
                 before = changes[path][0]
-                if before is None:
-                    path.unlink()
-                else:
-                    write_private(path, before)
+                apply_file(path, before)
             except OSError as rollback:
                 failures.append(str(rollback))
         if restarting and not failures:
@@ -943,6 +1052,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             return self._json(401, {"ok": False, "error": "令牌不正确（URL 后加 ?token=面板令牌）"})
         try:
+            if path == "/api/system-proxy":
+                return self._json(200, system_proxy_status())
             if path == "/api/status":
                 status = core_status()
                 if status["running"]:
@@ -967,6 +1078,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(401, {"ok": False, "error": "令牌不正确"})
         try:
             body = self._body()
+            if path == "/api/system-proxy":
+                return self._json(200, set_system_proxy(body.get("enabled")))
             if path == "/api/start":
                 return self._json(200, start_core(body.get("mode", "normal")))
             if path == "/api/stop":
@@ -1031,7 +1144,8 @@ padding:10px 18px;border-radius:10px;display:none;max-width:90vw;box-shadow:0 4p
 <span class="muted">运行模式：</span>
 <select id="runmode" onchange="act('/api/mode',{mode:this.value})">
 <option value="rule">规则</option><option value="global">全局</option><option value="direct">直连</option></select>
-</div><p class="muted">本机代理地址 http://127.0.0.1:__MIXED_PORT__（HTTP/SOCKS 混合端口）</p></div>
+</div><p class="muted">本机代理地址 http://127.0.0.1:__MIXED_PORT__（HTTP/SOCKS 混合端口）</p>
+<button id="systemproxy" disabled>系统代理</button> <span class="muted">新开终端生效</span></div>
 
 <div class="card"><b>订阅</b>
 <div class="row" style="margin-top:10px">
@@ -1073,7 +1187,14 @@ msg(d.message);}catch(e){msg('失败：'+e.message);}refresh();}
 async function pasteSub(){try{const d=await api('/api/subscription/paste',
 {content:document.getElementById('paste').value});msg(d.message+'，请启动/重启内核生效');}
 catch(e){msg('失败：'+e.message);}refresh();}
-async function refresh(){try{const s=await api('/api/status');
+async function refreshProxy(){
+const button=document.getElementById('systemproxy');
+try{const p=await api('/api/system-proxy');
+button.textContent='系统代理 '+(p.enabled?'开 · '+p.port:'关')+'（'+(p.root?'root ':'')+p.home+'）';
+button.disabled=false;
+button.onclick=()=>act('/api/system-proxy',{enabled:!p.enabled});
+}catch(e){button.disabled=true;button.textContent='系统代理读取失败';}}
+async function refresh(){refreshProxy();try{const s=await api('/api/status');
 document.getElementById('status').innerHTML=
 `<span class="badge ${s.running?'on':'off'}">${s.running?'运行中':s.abnormal?'异常：端口未监听':'未运行'}</span>`+
 (s.pid?`<span class="badge">${s.mode==='tun'?'TUN 模式':s.mode==='normal'?'普通模式':'未知模式'}（${(s.owner||'未知').replaceAll('&','&amp;').replaceAll('<','&lt;')}） · PID ${s.pid}</span>`:'')+

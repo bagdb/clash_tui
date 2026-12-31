@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import panel
 import tui
@@ -24,7 +24,7 @@ class PortTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
             return patcher.start()
 
-        mock(patch.dict(os.environ, CLASH_DIR=tmp.name))
+        mock(patch.dict(os.environ, CLASH_DIR=tmp.name, HOME=tmp.name))
         for name in panel.PORT_ENV:
             os.environ.pop(name, None)
         mock(patch.multiple(panel, PORTS_FILE=str(self.settings), CONFIG=str(self.config),
@@ -136,3 +136,155 @@ class PortTest(unittest.TestCase):
         app.handle("\x1b")
         self.assertEqual(app.ports, ["7890", "9090"])
         self.assertTrue(app.handle("q"))
+
+    def test_proxy_round_trip(self):
+        bash = self.base / ".bashrc"
+        apt = self.base / ".config/apt/apt.conf.d/99clash-tui-proxy.conf"
+        for original in (b"# original\r\n", b"echo hello", b"# comment\xff\n"):
+            bash.write_bytes(original)
+            bash.chmod(0o640)
+            self.assertFalse(panel.system_proxy_status()["enabled"])
+            panel.set_system_proxy(True)
+            first = bash.read_bytes()
+            panel.set_system_proxy(True)
+            self.assertEqual(first, bash.read_bytes())
+            self.assertEqual(first.count(panel.PROXY_START), 1)
+            self.assertEqual(bash.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(panel.system_proxy_status()["port"], 7890)
+            for name, value in (("http_proxy", "http://127.0.0.1:7890"),
+                                ("https_proxy", "http://127.0.0.1:7890"),
+                                ("all_proxy", "socks5h://127.0.0.1:7890"),
+                                ("no_proxy", "localhost,127.0.0.1")):
+                for key in (name, name.upper()):
+                    self.assertIn(f"export {key}={value}\n".encode(), first)
+            for scheme in ("http", "https"):
+                self.assertIn(f'Acquire::{scheme}::Proxy "http://127.0.0.1:7890";', apt.read_text())
+            panel.set_system_proxy(False)
+            self.assertEqual(bash.read_bytes(), original)
+            self.assertFalse(apt.exists())
+
+    def test_proxy_sync(self):
+        panel.set_system_proxy(True)
+        bash = self.base / ".bashrc"
+        apt = self.base / ".config/apt/apt.conf.d/99clash-tui-proxy.conf"
+        with bash.open("a") as file:
+            file.write("# after\n")
+        panel.set_ports(8123, 9123)
+        for path in (bash, apt):
+            self.assertIn(":8123", path.read_text())
+            self.assertNotIn(":7890", path.read_text())
+        self.assertEqual(panel.system_proxy_status()["port"], 8123)
+        panel.set_system_proxy(False)
+        self.assertEqual(bash.read_text(), "# after\n")
+
+    @patch("panel.core_status", return_value={"running": True})
+    def test_proxy_rollback(self, status):
+        panel.set_system_proxy(True)
+        self.restart.side_effect = RuntimeError("失败")
+        with self.assertRaisesRegex(RuntimeError, "已回滚"):
+            panel.set_ports(8123, 9123)
+        self.assertEqual(panel.system_proxy_status()["port"], 7890)
+        self.assertIn(":7890", (self.base / ".config/apt/apt.conf.d/99clash-tui-proxy.conf").read_text())
+
+    @patch("tui.palette", return_value={})
+    @patch.object(tui.App, "submit")
+    def test_proxy_keys(self, submit, palette):
+        app = tui.App(None, None)
+        for key in ["\t"] * 4 + [curses.KEY_DOWN] * 2 + ["9", "\n", curses.KEY_RIGHT]:
+            app.handle(key)
+        self.assertEqual(submit.call_count, 2)
+        submit.assert_called_with(panel.set_system_proxy, True)
+        panel.set_system_proxy(True)
+        app.handle(curses.KEY_LEFT)
+        submit.assert_called_with(panel.set_system_proxy, False)
+
+    def terminal_app(self, tmux=""):
+        def mock(target, **kwargs):
+            patcher = patch(target, **kwargs)
+            self.addCleanup(patcher.stop)
+            return patcher.start()
+
+        os.environ["TMUX"] = tmux
+        mock("tui.palette")
+        mock("panel.core_status", return_value={})
+        mock("builtins.print")
+        self.save = mock("curses.def_prog_mode")
+        self.end = mock("curses.endwin")
+        self.restore = mock("curses.reset_prog_mode")
+        self.run_command = mock("tui.subprocess.run")
+        app = tui.App(Mock(), Mock())
+        app.tab, app.index = "设置", len(tui.PORTS)
+        return app
+
+    def test_terminal_toggle(self):
+        app = self.terminal_app()
+        panel.use_ports(8123, 9090)
+        with tui.ThreadPoolExecutor(max_workers=1) as pool:
+            app.pool = pool
+            for enabled in (True, False):
+                app.handle("\n")
+                self.assertEqual(app.job.result(timeout=2)["enabled"], enabled)
+                app.poll()
+                if enabled:
+                    self.assertIn("t 打开代理终端", app.notice_text)
+                app.handle("t")
+                self.run_command.assert_called_once()
+        args, kwargs = self.run_command.call_args
+        self.assertEqual(args[0], ["bash", "-i"])
+        self.assertEqual(kwargs["cwd"], str(self.base))
+        for name, value in (("http_proxy", "http://127.0.0.1:8123"),
+                            ("https_proxy", "http://127.0.0.1:8123"),
+                            ("all_proxy", "socks5h://127.0.0.1:8123"),
+                            ("no_proxy", "localhost,127.0.0.1")):
+            for key in (name, name.upper()):
+                self.assertEqual(kwargs["env"][key], value)
+        self.save.assert_called_once()
+        self.end.assert_called_once()
+        self.restore.assert_called_once()
+        app.screen.refresh.assert_called_once()
+
+    def test_terminal_tmux(self):
+        app = self.terminal_app("session")
+        panel.set_system_proxy(True)
+        self.run_command.return_value.returncode = 0
+        app.handle("t")
+        self.run_command.assert_called_once()
+        command = self.run_command.call_args[0][0]
+        self.assertEqual(command[:4], ["tmux", "new-window", "-c", str(self.base)])
+        for key, value in panel.proxy_environment(7890).items():
+            self.assertIn(f"{key}={value}", command)
+        self.save.assert_not_called()
+
+    def test_terminal_fallback_and_failure(self):
+        app = self.terminal_app("session")
+        panel.set_system_proxy(True)
+        self.run_command.side_effect = [Mock(returncode=1), FileNotFoundError("bash")]
+        app.handle("t")
+        self.assertEqual(self.run_command.call_args[0][0], ["bash", "-i"])
+        self.restore.assert_called_once()
+        self.assertIn("bash", app.failure)
+
+    def test_proxy_incomplete_block(self):
+        bash = self.base / ".bashrc"
+        original = panel.PROXY_START + b"\necho keep\n"
+        bash.write_bytes(original)
+        for enabled in (True, False):
+            with self.assertRaisesRegex(ValueError, "标记不完整"):
+                panel.set_system_proxy(enabled)
+            self.assertEqual(bash.read_bytes(), original)
+
+    def test_proxy_api(self):
+        handler = panel.Handler.__new__(panel.Handler)
+        handler.path = "/api/system-proxy"
+        handler._authorized = lambda: True
+        handler._json = lambda code, body: (code, body)
+        for enabled in (True, False):
+            handler._body = lambda: {"enabled": enabled}
+            code, result = handler.do_POST()
+            self.assertEqual(code, 200)
+            self.assertTrue(result["ok"])
+            code, status = handler.do_GET()
+            self.assertEqual(code, 200)
+            self.assertEqual(status["home"], str(self.base))
+            self.assertEqual(status["root"], os.geteuid() == 0)
+            self.assertEqual(status["enabled"], enabled)
