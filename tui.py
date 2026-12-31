@@ -39,12 +39,12 @@ HELP = (
 BOLD, DIM, REV = curses.A_BOLD, curses.A_DIM, curses.A_REVERSE
 
 
-def palette():
+def palette(use_color=True):
     styles = {"normal": 0, "cyan": BOLD, "green": BOLD, "yellow": BOLD,
               "red": REV | BOLD, "dim": DIM}
     result = {(key, selected): attr | (REV if selected else 0)
               for key, attr in styles.items() for selected in (False, True)}
-    if curses.has_colors() and curses.COLORS >= 8:
+    if use_color and curses.has_colors() and curses.COLORS >= 8:
         try:
             curses.use_default_colors()
             background = -1
@@ -167,7 +167,37 @@ def edit_text(value, raw):
 
 
 def cells(text):
-    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+    return sum(char_width(c) for c in text)
+
+
+def char_width(c):
+    if unicodedata.category(c) in ("Mn", "Me"):
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+
+def log_level(line):
+    for token in line.lower().split():
+        level = token.split("level=", 1)[-1].strip('[]"():,')
+        if level in ("error", "fatal", "panic"):
+            return "red"
+        if level in ("warn", "warning"):
+            return "yellow"
+        if level == "info":
+            return "green"
+    return "normal"
+
+
+def site_display(result, color, compact=False):
+    if result.startswith("失败"):
+        return "✗ " + result, "red"
+    if " HTTP " not in result:
+        return "○ " + result, color
+    blocked = result.endswith("可达但受限")
+    detail = result.split(" 可达")[0]
+    if compact:
+        detail = detail.replace(" ms HTTP ", "ms ")
+    return ("! 受限 " if blocked else "✓ 可达 ") + detail, "yellow" if blocked else "green"
 
 
 def wrap_cells(text, width):
@@ -239,7 +269,7 @@ def clip(line, width):
     for char in line:
         if not char.isprintable():
             char = " "
-        width -= 2 if unicodedata.east_asian_width(char) in "WF" else 1
+        width -= char_width(char)
         if width < 0:
             break
         out.append(char)
@@ -293,6 +323,7 @@ class App:
         self.pending = {}
         self.results = {}
         self.screen, self.pool = screen, pool
+        self.w = 0
         self.tab = TABS[0]
         self.status = panel.core_status()
         self.groups = []
@@ -309,7 +340,7 @@ class App:
         self.cancel = threading.Event()
         self.refresh = self.job = None
         self.due = 0
-        self.styles = palette()
+        self.styles = palette("NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb")
         self.fields = ["", ""]
         self.reset_ports()
 
@@ -332,6 +363,8 @@ class App:
             self.message = ""
         else:
             self.message = message
+            if message_level(message) == "green" and time.monotonic() >= self.notice_until:
+                self.notice(message, seconds=3)
 
     def notice(self, text, seconds=2):
         self.notice_text = text
@@ -552,7 +585,7 @@ class App:
 
     def header(self, mode):
         s = self.status
-        x = self.put(0, 0, " Mihomo ", "cyan", BOLD)
+        x = self.put(0, 0, " MIHOMO ", "cyan", BOLD)
         state, color = ("运行中", "green") if s["running"] else ("未运行", "red")
         if s.get("abnormal"):
             state = "异常：端口未监听"
@@ -560,18 +593,96 @@ class App:
         if s["running"] or s.get("abnormal"):
             kind = {"tun": "TUN", "normal": "普通"}.get(s["mode"], "未知模式")
             badge = {"normal": "normal_badge", "tun": "tun_badge"}.get(s["mode"], "yellow")
+            if s.get("owner") in ("root", "0"):
+                badge = "tun_badge"
             x = self.put(0, x+1, f" {kind}（{s.get('owner') or '未知'}） ", badge, BOLD if badge != "yellow" else BOLD | REV)
-        for label, value in (("模式", mode), ("PID", s["pid"] or "—"),
-                             ("端口", s.get("port", panel.MIXED_PORT))):
-            x = self.put(0, x+1, label+" ", "dim")
-            x = self.put(0, x, str(value), attr=BOLD)
-        if self.start == 3:
-            x = self.put(1, 1, f"策略组 {self.group or '—'}  →  ", "dim")
-            self.put(1, x, self.active.get("now") or "—", "green", BOLD)
+        if self.w >= 68:
+            for label, value in (("模式", mode), ("PID", s.get("pid") or "—"),
+                                 ("端口", s.get("port", panel.MIXED_PORT))):
+                x = self.put(0, x+2, label+" ", "dim")
+                x = self.put(0, x, str(value), attr=BOLD)
+        if self.start == 3 and self.tab == "状态" and self.h >= 20 and self.w >= 60:
+            x = 1
+            for label, key in (("内核", "core_installed"), ("配置", "config_exists"),
+                               ("订阅", "subscription_saved"), ("GeoIP", "geoip_ready"),
+                               ("GeoSite", "geosite_ready")):
+                ready = s.get(key)
+                x = self.put(1, x, ("✓ " if ready else "○ ") + label + "    ",
+                             "green" if ready else "dim")
+        elif self.start == 3:
+            x = self.put(1, 1, "策略组 ", "dim")
+            x = self.put(1, x, self.group or "—", end=self.w//2)
+            self.put(1, x, "  →  " + (self.active.get("now") or "—"), "green", BOLD)
+        step = (self.w-1)//len(TABS)
         for i, tab in enumerate(TABS):
             active = tab == self.tab
-            self.put(self.start-1, i*9, f"  {tab}  ", "cyan" if active else "dim",
-                     REV | BOLD if active else 0)
+            label = ("▶" if active else " ") + tab + " "
+            self.put(self.start-1, i*step + max(0, (step-6)//2), label,
+                     "cyan" if active else "normal", REV | BOLD if active else 0)
+
+    def dashboard(self, mode):
+        s = self.status
+        port = s.get("port", panel.MIXED_PORT)
+        node = self.active.get("now") or "—"
+        try:
+            enabled = panel.system_proxy_status()["enabled"]
+            switch, color = ("● 开", "green") if enabled else ("○ 关", "dim")
+        except (OSError, RuntimeError):
+            switch, color = "未知", "yellow"
+        y, w = self.start, self.w-1
+        roomy = self.h >= 20 and w >= 59
+        if roomy:
+            col = (w+1)//3
+            cards = (
+                ("内核运行", ("异常" if s.get("abnormal") else
+                          "● 运行中" if s["running"] else "○ 未运行"),
+                 "green" if s["running"] else "yellow", f"PID  {s.get('pid') or '—'}"),
+                ("运行模式", mode, "cyan", f"策略组  {self.group or '—'}"),
+                ("系统代理", switch, color, "设置页切换"),
+            )
+            for i, (title, value, tone, detail) in enumerate(cards):
+                x = i*col
+                width = col-1 if i < 2 else w-x
+                self.box(y, x, 4, width, title, True)
+                self.put(y+1, x+3, value, tone, BOLD)
+                self.put(y+2, x+3, detail, "dim", end=x+width-1)
+            y += 4
+            self.box(y, 0, 3, w, "本地端口  /  当前节点", True)
+            x = self.put(y+1, 3, f"代理 {port}   控制 {panel.CONTROLLER_PORT}   │   ")
+            self.put(y+1, x, node, "green", BOLD, w-2)
+            y += 3
+            title = "内核操作"
+        else:
+            title = f"{mode}  代理 {port}  控制 {panel.CONTROLLER_PORT}"
+            self.put(self.h-2, 1, "系统代理 " + switch, color, BOLD)
+            self.put(self.h-2, 16, "节点 " + node)
+        height = self.h-y-2
+        self.box(y, 0, height, w, title, True)
+        descriptions = ("使用本地 HTTP / SOCKS 端口", "通过虚拟网卡接管流量",
+                        "重新加载配置并启动", "结束当前内核进程",
+                        "← →  切换规则、全局或直连", "删除配置、订阅、缓存和日志")
+        # 有多余空间时，优先分隔启动、进程控制与配置操作。
+        stride = 2 if height >= 13 else 1
+        grouped = 10 <= height < 13
+        used = (len(ACTIONS)-1)*stride + 1 + (2 if grouped else 0)
+        pad = max(0, (height-2-used)//2)
+        for i, label in enumerate(ACTIONS):
+            row = y+1+pad+(i-self.top)*stride
+            if grouped:
+                row += i//2
+            if not y < row < y+height-1:
+                continue
+            selected = i == self.index
+            if selected:
+                self.put(row, 1, " "*(w-2), selected=True)
+            self.put(row, 2, "▶" if selected else "○", "cyan", BOLD, selected=selected)
+            if i == 4:
+                label += f" ‹ {mode} ›"
+            self.put(row, 5, label, attr=BOLD if selected else 0, end=w-1, selected=selected)
+            desc = descriptions[i] if w >= 56 else ("本地端口", "虚拟网卡", "重载配置",
+                                                     "结束进程", "← → 切换", "需确认")[i]
+            self.put(row, max(25, w//2), "│ " + desc, "normal" if selected else "dim",
+                     end=w-1, selected=selected)
 
     def form(self):
         if self.tab == "设置":
@@ -582,7 +693,7 @@ class App:
                     else "端口范围 1–65535，保存后自动重启运行中的内核")
         else:
             fields = self.fields
-            title = "已保存链接 · 留空复用" if self.status["subscription_saved"] else "尚未保存链接"
+            title = "订阅导入 · 留空复用" if self.status.get("subscription_saved") else "订阅导入 · 尚未保存链接"
             note = "本地导入后，运行中的内核需手动重启"
         available = self.h-self.start-4
         if available < 3 or self.w < 11:
@@ -596,19 +707,36 @@ class App:
             focus = i == self.index
             if compact and not focus:
                 continue
+            if focus:
+                self.put(y+1, 1, "▶", "cyan", BOLD)
             if self.tab == "设置" and i == len(PORTS):
                 self.proxy_field(y, label, focus)
             else:
                 self.field(y, 2, self.w-5, label, fields[i], focus)
             y += 3
         if y < self.h-3:
+            if self.tab == "设置" and self.w < 52 and not overrides:
+                note = "端口 1–65535 · 保存后重启内核"
+            if self.tab == "订阅" and self.status.get("subscription_saved"):
+                try:
+                    saved = Path(panel.SUB_FILE).read_text(encoding="utf-8").strip()
+                except (OSError, UnicodeError):
+                    saved = "读取失败"
+                space = self.h-3-y
+                if space >= 4:
+                    self.box(y, 2, space-1, self.w-5, "已保存链接", True)
+                    for j, line in enumerate(wrap_cells(saved, self.w-9)[:space-3]):
+                        self.put(y+1+j, 4, line)
+                    y += space-1
+                else:
+                    note = saved
             self.put(y, 3, note, "dim", end=self.w-2)
 
-    def listing(self, items, mode):
+    def listing(self, items):
         n = len(items)
-        info = "Enter 执行   ← → 切换运行模式"
+        compact = self.w < 68
         if self.tab == "节点":
-            width = max(2, (self.w-30)//3)
+            width = max(4, (self.w-22)//3)
             info = (f"组 {clip(self.group, width) or '—'}  地区 {clip(self.region, width)}"
                     f"  搜索 {self.query or '—'}")
         elif self.tab == "测试":
@@ -622,12 +750,14 @@ class App:
             msg = "暂无日志" if self.tab == "日志" else "暂无节点，请检查内核、订阅或筛选条件"
             if self.tab == "节点" and self.active and not self.active["nodes"]:
                 msg = "本组无直属节点，请用 [ ] 切换到其他策略组"
-            self.put(self.start+1, 2, msg, "dim", end=self.w-3)
+            for j, part in enumerate(wrap_cells(msg, self.w-5)[:self.height]):
+                self.put(self.start+1+j, 2, part, "dim", end=self.w-3)
         offset, size = scrollbar(self.top, n, self.height)
         for line in range(self.height):
             y = self.start+1+line
             thumb = offset <= line < offset+size
-            self.put(y, self.w-3, "█" if thumb else "░", "cyan" if thumb else "dim")
+            if n > self.height:
+                self.put(y, self.w-3, "█" if thumb else "░", "cyan" if thumb else "dim")
             i = self.top+line
             if i >= n:
                 continue
@@ -638,6 +768,7 @@ class App:
 
             if selected:
                 write(1, " " * max(0, self.w-4))
+                write(1, "▶", "cyan", BOLD)
             if self.tab == "节点":
                 name = row["name"]
                 delay_key = (self.group, name)
@@ -646,28 +777,32 @@ class App:
                 delay = "—" if level == "dim" else ("超时" if not ms or ms < 0 else f"{ms} ms")
                 current = name == self.active.get("now")
                 if current:
-                    write(2, "*", "green", BOLD)
-                write(4, clip(row["country"], 8))
-                write(13, clip(delay, 9), level)
-                write(23, name, "green" if current else "normal", BOLD if current else 0)
+                    write(3, "●", "green", BOLD)
+                write(5, clip(row["country"], 6 if compact else 8))
+                write(12 if compact else 15, clip(delay, 9), level, BOLD)
+                if not compact:
+                    bars = {"green": "━━━", "yellow": "━━·", "red": "━··", "dim": "···"}
+                    write(25, bars[level] if ms and ms > 0 else "···", level)
+                write(22 if compact else 31, name, "green" if current else "normal",
+                      BOLD if current else 0)
             elif self.tab == "测试":
                 name, url = row
-                result, color = self.results.get(name, ("未测", "dim"))
-                write(2, name)
-                write(17, urlsplit(url).netloc, "dim")
-                write(36, result, color)
+                result, color = site_display(*self.results.get(name, ("未测", "dim")), compact)
+                write(3, name, attr=BOLD)
+                if not compact:
+                    write(19, urlsplit(url).netloc, "dim")
+                write(17 if compact else 40, result, color, BOLD)
             else:
-                if self.tab == "状态" and i == 4:
-                    row += "  ‹ " + mode + " ›"
-                write(2, row, attr=BOLD if selected else 0)
+                write(3, row, log_level(row), BOLD if selected else 0)
 
     def help_panel(self):
         w, h = min(60, self.w-1), min(len(HELP)+2, self.h)
         x, y = (self.w-1-w)//2, (self.h-h)//2
-        self.box(y, x, h, w, "快捷键 · ? 关闭", True, True)
+        self.box(y, x, h, w, "快捷键  /  ? 关闭", True, True)
         for i, (key, desc) in enumerate(HELP[:max(0, h-2)]):
-            self.put(y+1+i, x+2, key, "yellow", BOLD, x+w-1)
-            self.put(y+1+i, x+19, desc, end=x+w-1)
+            self.put(y+1+i, x+2, key, "cyan", BOLD, x+w-1)
+            self.put(y+1+i, x+18, "│", "dim")
+            self.put(y+1+i, x+20, desc, end=x+w-1)
 
     def popup(self):
         if self.failure:
@@ -703,7 +838,17 @@ class App:
         for i, line in enumerate(lines[page*capacity:(page+1)*capacity]):
             self.put(y+1+i, x+2, line, end=x+w-1)
         if h >= 4:
-            self.put(y+h-2, x+2, hint, color, BOLD, x+w-1)
+            self.put(y+h-2, x+max(2, (w-cells(hint))//2), hint, color, BOLD, x+w-1)
+
+    def toast(self, message):
+        w = min(self.w-1, 68, max(24, cells(message)+6))
+        lines = wrap_cells(message, w-4)[:max(0, self.h-2)]
+        h = len(lines)+2
+        x, y = (self.w-1-w)//2, (self.h-h)//2
+        self.cursor = None
+        self.box(y, x, h, w, "提示", clear=True, color=message_level(message))
+        for i, line in enumerate(lines):
+            self.put(y+1+i, x+2, line, attr=BOLD)
 
     def draw(self):
         self.h, self.w = self.screen.getmaxyx()
@@ -717,10 +862,12 @@ class App:
         self.index, self.top = viewport(self.index, self.top, len(items), self.height)
         if self.tab in ("订阅", "设置"):
             self.form()
+        elif self.tab == "状态":
+            self.dashboard(mode)
         else:
-            self.listing(items, mode)
-        message = self.notice_text if time.monotonic() < self.notice_until else self.message
-        self.put(self.h-2, 1, message, message_level(message), BOLD)
+            self.listing(items)
+        if self.tab != "状态" or self.h >= 20 and self.w >= 60:
+            self.put(self.h-2, 1, "─" * max(0, self.w-3), "dim")
         hint = "Tab/Shift-Tab 切页 ↑↓/jk 移动 Enter 确认 r 刷新 ? 帮助 q 退出"
         if self.dialog == "搜索" or self.tab == "订阅":
             hint = "Enter 提交 Esc 取消 Backspace 删除"
@@ -736,6 +883,12 @@ class App:
             hint = "/ 搜索 [] 切组 ←→ 地区 t 测速 f 最快 g/G 首尾 Tab 切页 ? 帮助 q 退出"
         elif self.tab == "测试":
             hint = "↑↓ 选择 Enter 测单站 t/r 测全部 Tab 切页 ? 帮助 q 退出"
+        elif self.tab == "日志":
+            hint = "↑↓ 浏览 PgUp/PgDn 翻页 g/G 首尾 r 刷新 Tab 切页 ? 帮助 q 退出"
+        if self.w < 68 and not self.dialog:
+            action = {"节点": "/ 搜索 t 测速", "日志": "r 刷新", "测试": "t 全测",
+                      "订阅": "Enter 编辑", "设置": "Enter 确认"}.get(self.tab, "Enter 执行")
+            hint = f"Tab 切页 {action} ? 帮助 q 退出"
         x = 1
         for i, token in enumerate(hint.split()):
             x = self.put(self.h-1, x, token+" ", "dim" if i%2 else "cyan", 0 if i%2 else BOLD)
@@ -748,6 +901,11 @@ class App:
         elif self.dialog == "搜索":
             w = min(64, self.w-3)
             self.field((self.h-3)//2, (self.w-w)//2, w, "搜索节点 · 留空清除", self.value, True)
+        elif not self.dialog:
+            if time.monotonic() < self.notice_until:
+                self.toast(self.notice_text)
+            elif self.job or self.measurement:
+                self.toast(self.message if message_level(self.message) == "cyan" else "处理中…")
         try:
             if self.cursor:
                 self.screen.move(*self.cursor)

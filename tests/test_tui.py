@@ -557,3 +557,51 @@ class ModeMatrixTest(unittest.TestCase):
                                  (" 运行中 ", "green", tui.BOLD | tui.REV))
                 self.assertEqual(put.call_args_list[2].args[2:],
                                  (f" {label}（{owner}） ", mode + "_badge", tui.BOLD))
+
+
+class RenderTest(unittest.TestCase):
+    def test_site_display(self):
+        for result, prefix, tone in (
+            (tui.site_result(200, 502), "✓ 可达", "green"),
+            (tui.site_result(403, 23), "! 受限", "yellow"),
+            (tui.site_result(reason="超时"), "✗ 失败", "red"),
+        ):
+            label, color = tui.site_display(*result, compact=True)
+            self.assertTrue(label.startswith(prefix))
+            self.assertEqual(color, tone)
+            self.assertLessEqual(tui.cells(label), 20)
+
+    def test_log_level(self):
+        for line, color in (('time="12:05" level=warning msg="timeout"', "yellow"),
+                            ("[INFO] error count: 0", "green"), ("WARN 重试", "yellow"),
+                            ("level=error", "red"), ("连接中", "normal")):
+            self.assertEqual(tui.log_level(line), color)
+
+    def test_combining_width(self):
+        self.assertEqual(tui.cells("中e\u0301文"), 5)
+        self.assertEqual(tui.clip("中e\u0301文", 3), "中e\u0301")
+
+    @patch.dict("os.environ", NO_COLOR="1")
+    @patch("tui.curses.init_pair")
+    @patch("panel.core_status", return_value=dict(running=False))
+    @patch("panel.system_proxy_status", return_value=dict(enabled=False))
+    def test_dashboard(self, proxy, status, init_pair):
+        screen = Mock()
+        app = tui.App(screen, None)
+        self.addCleanup(app.measure_pool.shutdown)
+        app.refilter()
+        for h, w in ((10, 40), (24, 80)):
+            screen.getmaxyx.return_value = h, w
+            for index, action in enumerate(tui.ACTIONS):
+                screen.reset_mock()
+                app.index = index
+                app.draw()
+                lines = []
+                for (y, x, part, _), _ in screen.addstr.call_args_list:
+                    self.assertTrue(0 <= y < h)
+                    self.assertLess(x + tui.cells(part), w)
+                    lines.append(part)
+                text = "".join(lines)
+                for label in (*tui.TABS, action, "系统代理", str(tui.panel.CONTROLLER_PORT)):
+                    self.assertIn(label, text)
+        init_pair.assert_not_called()
