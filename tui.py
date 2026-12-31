@@ -506,6 +506,23 @@ class App:
         if focus and w >= 5:
             self.cursor = y+1, pos
 
+    def proxy_field(self, y, title, focus):
+        self.box(y, 2, 3, self.w-5, title, focus, True)
+        end = self.w-5
+        try:
+            proxy = panel.system_proxy_status()
+        except (OSError, RuntimeError):
+            self.put(y+1, 4, "读取失败", "red", BOLD, end)
+            return
+        enabled = proxy["enabled"]
+        user = "root" if proxy["root"] else proxy["home"]
+        x = self.put(y+1, 4, " 开 " if enabled else " 关 ",
+                     "green" if enabled else "dim", BOLD | REV if enabled else REV, end)
+        x = self.put(y+1, x, f" · {proxy['port'] or panel.MIXED_PORT} · ", end=end)
+        x = self.put(y+1, x, " t ", "cyan", BOLD | REV, end)
+        x = self.put(y+1, x, " 打开代理终端", end=end)
+        self.put(y+1, x, f" · {user}", "dim", end=end)
+
     def header(self, mode):
         s = self.status
         x = self.put(0, 0, " Mihomo ", "cyan", BOLD)
@@ -539,24 +556,22 @@ class App:
             fields = self.fields
             title = "已保存链接 · 留空复用" if self.status["subscription_saved"] else "尚未保存链接"
             note = "本地导入后，运行中的内核需手动重启"
+        available = self.h-self.start-4
+        if available < 3 or self.w < 11:
+            if self.start < self.h-2:
+                self.put(self.start, 0, "请放大窗口", "dim")
+            return
         self.box(self.start, 0, self.h-self.start-2, self.w-1, title, True)
         y = self.start+1
-        compact = self.h-self.start < (11 if self.tab == "设置" else 10)
+        compact = available < 3 * len(self.items())
         for i, label in enumerate(self.items()):
             focus = i == self.index
             if compact and not focus:
                 continue
             if self.tab == "设置" and i == len(PORTS):
-                try:
-                    proxy = panel.system_proxy_status()
-                    user = "root" if proxy["root"] else proxy["home"]
-                    value = f"{'开' if proxy['enabled'] else '关'} · {proxy['port'] or panel.MIXED_PORT} · {'t 打开代理终端' if proxy['enabled'] else '新开终端生效'} · {user}"
-                except (OSError, RuntimeError):
-                    value = "读取失败"
-                self.put(y, 3, f"{label}  {value}", "cyan", REV if focus else 0, end=self.w-2)
-                y += 1
-                continue
-            self.field(y, 2, self.w-5, label, fields[i], focus)
+                self.proxy_field(y, label, focus)
+            else:
+                self.field(y, 2, self.w-5, label, fields[i], focus)
             y += 3
         if y < self.h-3:
             self.put(y, 3, note, "dim", end=self.w-2)

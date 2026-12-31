@@ -198,6 +198,52 @@ class PortTest(unittest.TestCase):
         app.handle(curses.KEY_LEFT)
         submit.assert_called_with(panel.set_system_proxy, False)
 
+    @patch("curses.has_colors", return_value=False)
+    @patch("panel.system_proxy_status")
+    def test_proxy_field(self, status, colors):
+        screen = Mock()
+        app = tui.App(screen, None)
+        app.tab, app.start, app.h, app.w = "设置", 3, 17, 80
+        app.styles["green", False] = curses.COLOR_GREEN
+        app.styles["cyan", False] = curses.COLOR_CYAN
+        for enabled, index in [(True, len(tui.PORTS)), (False, 0)]:
+            screen.reset_mock()
+            app.index = index
+            status.return_value = dict(enabled=enabled, root=False, home="/home/agdb", port=8123)
+            app.form()
+            border = app.styles["cyan" if enabled else "dim", False]
+            screen.addstr.assert_any_call(10, 4, " 系统代理 ", border | tui.BOLD)
+            screen.addstr.assert_any_call(11, 2, "│", border)
+            badge = curses.COLOR_GREEN | tui.BOLD if enabled else tui.DIM
+            screen.addstr.assert_any_call(11, 4, " 开 " if enabled else " 关 ", badge | tui.REV)
+            screen.addstr.assert_any_call(11, 8, " · 8123 · ", 0)
+            screen.addstr.assert_any_call(11, 18, " t ", curses.COLOR_CYAN | tui.BOLD | tui.REV)
+            screen.addstr.assert_any_call(11, 21, " 打开代理终端", 0)
+
+    @patch("curses.has_colors", return_value=False)
+    @patch("panel.system_proxy_status", return_value=dict(enabled=True, root=True, port=7890))
+    def test_proxy_layout(self, status, colors):
+        screen = Mock()
+        app = tui.App(screen, None)
+        app.tab, app.index, app.w = "设置", len(tui.PORTS), 42
+        for h in range(8, 18):
+            with self.subTest(height=h):
+                screen.reset_mock()
+                app.h, app.start = h, 3 if h >= 14 else 2
+                app.form()
+                rows = [(y, x, line) for (y, x, line, _), _ in screen.addstr.call_args_list]
+                self.assertTrue(all(y < h-2 for y, _, _ in rows))
+                if h == 8:
+                    self.assertIn((2, 0, "请放大窗口"), rows)
+                    continue
+                top = app.start + (7 if h >= 16 else 1)
+                self.assertIn((top, 4, " 系统代理 "), rows)
+                self.assertIn((top+2, 2, "╰" + "─"*35 + "╯"), rows)
+                self.assertLess(top+2, h-3)
+                for y, x, line in rows:
+                    if line.startswith("端口范围"):
+                        self.assertTrue(top+2 < y < h-3)
+
     def terminal_app(self, tmux=""):
         def mock(target, **kwargs):
             patcher = patch(target, **kwargs)
