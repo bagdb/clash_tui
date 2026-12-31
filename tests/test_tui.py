@@ -4,9 +4,49 @@ import threading
 import tempfile
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import tui
+
+
+class SudoTest(unittest.TestCase):
+    @patch("tui.palette")
+    @patch("panel.core_status", return_value={})
+    @patch("tui.curses")
+    @patch("tui.subprocess.run")
+    def test_poll_authentication(self, run, terminal, status, palette):
+        for code in (0, 1):
+            with self.subTest(code=code):
+                calls = []
+                screen = Mock()
+                terminal.def_prog_mode.side_effect = lambda: calls.append("save")
+                terminal.endwin.side_effect = lambda: calls.append("exit")
+                terminal.reset_prog_mode.side_effect = lambda: calls.append("reset")
+                screen.refresh.side_effect = lambda: calls.append("refresh")
+
+                def validate(command):
+                    self.assertEqual(command, ["sudo", "-v"])
+                    self.assertIs(threading.current_thread(), threading.main_thread())
+                    calls.append("validate")
+                    return Mock(returncode=code)
+
+                run.side_effect = validate
+                with tui.ThreadPoolExecutor(max_workers=1) as pool, patch(
+                    "panel.stop_core", side_effect=[tui.panel.SudoPasswordRequired(), {"message": "已停止"}]
+                ) as stop:
+                    app = tui.App(screen, pool)
+                    app.submit(stop)
+                    app.job.exception(timeout=2)
+                    app.poll()
+                    self.assertEqual(calls, ["save", "exit", "validate", "reset", "refresh"])
+                    if code:
+                        self.assertIn("验证失败", app.failure)
+                        stop.assert_called_once()
+                    else:
+                        app.job.result(timeout=2)
+                        app.poll()
+                        self.assertEqual(stop.call_count, 2)
+                        self.assertEqual(app.message, "已停止")
 
 
 class NavigationTest(unittest.TestCase):

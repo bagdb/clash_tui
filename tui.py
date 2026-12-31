@@ -2,6 +2,7 @@
 import curses
 import os
 import queue
+import subprocess
 import threading
 import time
 import unicodedata
@@ -328,8 +329,31 @@ class App:
         return False
 
     def submit(self, func, *args):
+        self.retry = (func, args) if func in (panel.stop_core, panel.clean_runtime, panel.restart_core) else None
         self.job = self.pool.submit(func, *args)
         self.message = "处理中…"
+
+    def job_result(self):
+        try:
+            return self.job.result()
+        except panel.SudoPasswordRequired:
+            if not self.retry:
+                raise
+        # poll 只在主线程执行。每次操作最多交互验证一次。
+        func, args = self.retry
+        self.retry = None
+        curses.def_prog_mode()
+        try:
+            curses.endwin()
+            if subprocess.run(["sudo", "-v"]).returncode:
+                raise RuntimeError("sudo 验证失败")
+        except KeyboardInterrupt:
+            raise RuntimeError("已取消 sudo 验证") from None
+        finally:
+            curses.reset_prog_mode()
+            self.screen.refresh()
+        self.job = self.pool.submit(func, *args)
+        return None
 
     def test_sites(self, sites):
         for name, url in sites:
@@ -373,7 +397,9 @@ class App:
             self.delays.update(((self.measure_group, n["name"]), n["delay"]) for n in batch)
         if self.job and self.job.done():
             try:
-                result = self.job.result()
+                result = self.job_result()
+                if result is None:
+                    return
                 if self.selection:
                     group, name = self.selection
                     for item in self.groups:
@@ -454,8 +480,9 @@ class App:
         if s.get("abnormal"):
             state = "异常：端口未监听"
         x = self.put(0, x, f" {state} ", color, BOLD | REV)
-        if s["running"] and s["mode"] == "tun":
-            x = self.put(0, x+1, " TUN ", "yellow", BOLD | REV)
+        if s["running"] or s.get("abnormal"):
+            kind = {"tun": "TUN", "normal": "普通"}.get(s["mode"], "未知模式")
+            x = self.put(0, x+1, f" {kind}（{s.get('owner') or '未知'}） ", "yellow", BOLD | REV)
         for label, value in (("模式", mode), ("PID", s["pid"] or "—"),
                              ("端口", s.get("port", panel.MIXED_PORT))):
             x = self.put(0, x+1, label+" ", "dim")

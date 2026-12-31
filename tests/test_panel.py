@@ -2,6 +2,7 @@
 """面板离线逻辑测试：python3 -m unittest discover -s tests -v"""
 import base64
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -130,6 +131,39 @@ class CountryTest(unittest.TestCase):
         self.assertEqual(panel.detect_country("神秘节点"), "其他")
 
 
+class ProcessTest(unittest.TestCase):
+    @patch("panel.os.kill", side_effect=[PermissionError(), ProcessLookupError()])
+    def test_probe(self, kill):
+        self.assertTrue(panel.pid_alive(123))
+        self.assertFalse(panel.pid_alive(123))
+        self.assertFalse(panel.pid_alive(-1))
+
+    @patch("panel.port_open", return_value=True)
+    @patch("panel.read_pid", return_value=os.getpid())
+    @patch("panel.os.stat", return_value=os.stat_result((0,) * 10))
+    def test_owner(self, stat, read, port):
+        status = panel.core_status()
+        self.assertTrue(status["running"])
+        stat.assert_any_call(f"/proc/{os.getpid()}")
+        self.assertEqual(status["owner"], "root")
+        with patch("panel.pwd.getpwuid", side_effect=KeyError):
+            self.assertEqual(panel.core_status()["owner"], "0")
+
+    @patch("panel.os.geteuid", return_value=1000)
+    @patch("panel.stop_core")
+    def test_restart_tun_preserves_process(self, stop, uid):
+        with self.assertRaisesRegex(RuntimeError, "sudo"):
+            panel.restart_core("tun")
+        stop.assert_not_called()
+
+    @patch("panel.os.remove", side_effect=PermissionError)
+    @patch("panel.subprocess.run")
+    def test_remove_pid(self, run, remove):
+        run.return_value.returncode = 0
+        panel.remove_pid()
+        self.assertEqual(run.call_args.args[0], ["sudo", "-n", "rm", "-f", "--", panel.PID_FILE])
+
+
 class CoreTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -155,6 +189,54 @@ class CoreTest(unittest.TestCase):
         self.proc = self.spawn.return_value
         self.proc.pid = 123
         self.proc.poll.return_value = None
+
+    @patch("panel.os.waitpid", side_effect=ChildProcessError)
+    @patch("panel.os.kill", side_effect=PermissionError)
+    def test_sudo_stop(self, kill, wait):
+        Path(panel.PID_FILE).write_text("123")
+        self.alive.side_effect = [True] * 51 + [False, False]
+        panel.stop_core()
+        self.assertEqual([c.args[0] for c in self.check.call_args_list],
+                         [["sudo", "-n", "kill", "-TERM", "123"],
+                          ["sudo", "-n", "kill", "-KILL", "123"]])
+        self.assertFalse(Path(panel.PID_FILE).exists())
+
+    @patch("panel.os.kill", side_effect=PermissionError)
+    def test_password_required(self, kill):
+        Path(panel.PID_FILE).write_text("123")
+        self.check.return_value.returncode = 1
+        self.check.return_value.stderr = "sudo: a password is required"
+        with self.assertRaises(panel.SudoPasswordRequired):
+            panel.stop_core()
+        self.assertEqual(panel.read_pid(), 123)
+
+    def test_readonly_runtime(self):
+        base = Path(panel.PID_FILE).parent
+        paths = [Path(panel.PID_FILE), Path(panel.LOG_FILE)]
+        paths.extend(base / name for name in ("cache.db", "cache.db-shm", "cache.db-wal"))
+        for path in paths:
+            path.write_text("stale")
+            path.chmod(0o400)
+        self.ports.side_effect = [False, False, True, True]
+        access = os.access
+
+        def writable(path, mode):
+            return False if mode == os.W_OK and Path(path) in paths else access(path, mode)
+
+        with patch("panel.BASE_DIR", str(base)), patch("panel.os.access", side_effect=writable):
+            panel.start_core()
+        self.assertEqual(panel.read_pid(), 123)
+        self.assertEqual(paths[1].read_bytes(), b"")
+        self.assertFalse(any(path.exists() for path in paths[2:]))
+
+    @patch("panel.os.geteuid", return_value=0)
+    @patch("panel.os.fchown")
+    def test_root_start(self, chown, uid):
+        self.ports.side_effect = [False, False, True, True]
+        panel.start_core()
+        owner = os.stat(panel.BASE_DIR)
+        self.assertEqual([c.args[1:] for c in chown.call_args_list],
+                         [(owner.st_uid, owner.st_gid)] * 2)
 
     def test_conflicts(self):
         for port in (panel.MIXED_PORT, panel.CONTROLLER_PORT):

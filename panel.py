@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import os
+import pwd
 import re
 import secrets
 import signal
@@ -114,13 +115,28 @@ def read_pid():
 
 
 def pid_alive(pid):
-    if not pid:
+    if not pid or pid <= 0:
         return False
     try:
         os.kill(pid, 0)
         return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
     except OSError:
         return False
+
+
+def pid_owner(pid):
+    try:
+        uid = os.stat(f"/proc/{pid}").st_uid
+    except OSError:
+        return None
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except (KeyError, OSError):
+        return str(uid)
 
 
 def pid_mode(pid):
@@ -149,6 +165,7 @@ def core_status():
         "running": running,
         "abnormal": alive and not running,
         "pid": pid if alive else None,
+        "owner": pid_owner(pid) if alive else None,
         "mode": pid_mode(pid) if alive else None,
         "core_installed": os.path.isfile(CORE_BIN) and os.access(CORE_BIN, os.X_OK),
         "config_exists": os.path.isfile(CONFIG),
@@ -161,6 +178,34 @@ def core_status():
         "is_root": hasattr(os, "geteuid") and os.geteuid() == 0,
         "base_dir": BASE_DIR,
     }
+
+
+def prepare_runtime():
+    caches = [os.path.join(BASE_DIR, name) for name in ("cache.db", "cache.db-shm", "cache.db-wal")]
+    for path in (PID_FILE, LOG_FILE, *caches):
+        if os.path.exists(path) and not os.access(path, os.W_OK):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                raise RuntimeError(f"无法删除不可写的运行文件 {path}：{error}") from error
+
+
+def open_runtime(path, mode):
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW, 0o600)
+
+    stream = open(path, mode, opener=opener)
+    try:
+        if os.geteuid() == 0:
+            owner = os.stat(BASE_DIR)
+            os.fchown(stream.fileno(), owner.st_uid, owner.st_gid)
+            os.fchmod(stream.fileno(), 0o600)
+        return stream
+    except BaseException:
+        stream.close()
+        raise
 
 
 def start_core(mode="normal"):
@@ -192,16 +237,17 @@ def start_core(mode="normal"):
         after = port_config(before, MIXED_PORT, CONTROLLER_PORT)
         if before != after:
             write_private(path, after)
+    prepare_runtime()
     check = subprocess.run([CORE_BIN, "-t", "-d", BASE_DIR, "-f", config],
                            capture_output=True, text=True, timeout=30)
     if check.returncode != 0:
         raise RuntimeError("配置校验失败：" + (check.stdout + check.stderr).strip()[-500:])
-    with open(LOG_FILE, "ab") as log:
+    with open_runtime(LOG_FILE, "ab") as log:
         proc = subprocess.Popen([CORE_BIN, "-d", BASE_DIR, "-f", config],
                                 stdout=log, stderr=log, stdin=subprocess.DEVNULL,
                                 start_new_session=True, cwd=BASE_DIR)
     try:
-        with open(PID_FILE, "w", encoding="utf-8") as f:
+        with open_runtime(PID_FILE, "w") as f:
             f.write(str(proc.pid))
         for _ in range(30):
             if proc.poll() is not None:
@@ -231,32 +277,60 @@ def start_core(mode="normal"):
         raise
 
 
+class SudoPasswordRequired(RuntimeError):
+    pass
+
+
+def sudo_noninteractive(*args):
+    result = subprocess.run(["sudo", "-n", *args], stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, env=dict(os.environ, LC_ALL="C"))
+    if result.returncode:
+        reason = result.stderr.strip()
+        if "password" in reason.lower():
+            raise SudoPasswordRequired("需要 sudo 密码，请在 TUI 中操作")
+        raise RuntimeError(f"sudo {args[0]} 失败：{reason}")
+
+
+def signal_core(pid, sig):
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        try:
+            sudo_noninteractive("kill", "-" + sig.name[3:], str(pid))
+        except RuntimeError:
+            if pid_alive(pid):
+                raise
+
+
+def remove_pid():
+    try:
+        os.remove(PID_FILE)
+    except FileNotFoundError:
+        pass
+    except PermissionError:
+        sudo_noninteractive("rm", "-f", "--", PID_FILE)
+
+
 def stop_core():
     pid = read_pid()
     if not pid_alive(pid):
-        try:
-            os.remove(PID_FILE)
-        except OSError:
-            pass
+        remove_pid()
         return {"ok": True, "message": "内核未运行", **core_status()}
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except PermissionError:
-        raise RuntimeError("无权停止该进程（可能是 root 启动的 TUN），请用 sudo 启动面板后再停")
-    for _ in range(50):
-        if not pid_alive(pid):
-            break
-        time.sleep(0.2)
-    if pid_alive(pid):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-    try:
-        os.remove(PID_FILE)
-    except OSError:
-        pass
-    return {"ok": True, "message": "已停止", **core_status()}
+    for sig, attempts in ((signal.SIGTERM, 50), (signal.SIGKILL, 10)):
+        signal_core(pid, sig)
+        for _ in range(attempts):
+            # 回收本面板启动的子进程，避免把僵尸进程当作仍在运行。
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+            if not pid_alive(pid):
+                remove_pid()
+                return {"ok": True, "message": "已停止", **core_status()}
+            time.sleep(0.2)
+    raise RuntimeError(f"停止超时，进程 {pid} 仍存在")
 
 
 def tail_log(lines=200):
@@ -733,9 +807,15 @@ def set_ports(mixed, controller):
 
 
 def restart_core(mode=None):
-    mode = mode or (pid_mode(read_pid()) if pid_alive(read_pid()) else "normal")
+    if not mode:
+        pid = read_pid()
+        mode = pid_mode(pid) if pid_alive(pid) else "normal"
+    if mode == "tun" and os.geteuid() != 0:
+        raise RuntimeError("重启 TUN 需要 root，请用 sudo ./tui.sh 重启，或先停止再启动普通代理")
+    if mode not in ("normal", "tun"):
+        raise RuntimeError("无法确认运行模式，请先停止再选择启动模式")
     stop_core()
-    return start_core(mode if mode in ("normal", "tun") else "normal")
+    return start_core(mode)
 
 
 def update_subscription(url):
@@ -956,7 +1036,7 @@ catch(e){msg('失败：'+e.message);}refresh();}
 async function refresh(){try{const s=await api('/api/status');
 document.getElementById('status').innerHTML=
 `<span class="badge ${s.running?'on':'off'}">${s.running?'运行中':s.abnormal?'异常：端口未监听':'未运行'}</span>`+
-(s.running?`<span class="badge">${s.mode==='tun'?'TUN 模式':'普通模式'} · PID ${s.pid}</span>`:'')+
+(s.pid?`<span class="badge">${s.mode==='tun'?'TUN 模式':s.mode==='normal'?'普通模式':'未知模式'}（${(s.owner||'未知').replaceAll('&','&amp;').replaceAll('<','&lt;')}） · PID ${s.pid}</span>`:'')+
 `<span class="badge">内核 ${s.core_installed?'已安装':'未安装（运行 setup.sh）'}</span>`+
 `<span class="badge">配置 ${s.config_exists?'已有':'无'}</span>`+
 `<span class="badge">Geo ${s.geoip_ready&&s.geosite_ready?'已预置':'缺失'}</span>`+
