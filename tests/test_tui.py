@@ -326,6 +326,39 @@ class MeasurementTest(unittest.TestCase):
         self.assertIn("切换被拒绝", app.failure)
         self.assertFalse(measurement.done())
 
+    @patch.object(tui.App, "proxy_terminal")
+    def test_system_proxy_during_measurement(self, terminal):
+        app = self.app
+        measurement = self.start()
+        progress = app.message
+        app.tab, app.index = "设置", len(tui.PORTS)
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)), \
+                patch.dict("os.environ", TMUX=""):
+            for key, enabled in (("\n", True), (curses.KEY_LEFT, False), (curses.KEY_RIGHT, True)):
+                app.handle(key)
+                job = app.job
+                app.handle("\n")
+                app.handle("t")
+                self.assertIs(app.job, job)
+                terminal.assert_not_called()
+                self.assertEqual(job.result(timeout=2)["enabled"], enabled)
+                app.poll()
+                self.assertIsNone(app.job)
+                self.assertIn("已开启" if enabled else "已关闭", app.notice_text)
+                self.assertEqual(app.message, progress)
+                self.assertIs(app.measurement, measurement)
+                self.assertFalse(measurement.done())
+            app.handle("t")
+            terminal.assert_called_once_with()
+        self.release.set()
+        measurement.result(timeout=2)
+        with patch("tui.snapshot", return_value=({}, [])):
+            app.poll()
+            app.refresh.result(timeout=2)
+        self.assertIsNone(app.measurement)
+        self.assertIn("测速完成", app.message)
+        self.assertIn("已开启", app.notice_text)
+
     def test_repeat_and_busy(self):
         app = self.app
         measurement = self.start()

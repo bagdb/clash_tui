@@ -323,16 +323,17 @@ class App:
         self.notice_text = text
         self.notice_until = time.monotonic() + seconds
 
-    def busy(self):
-        if self.measurement or self.job:
-            self.notice("测速中，请稍后重试" if self.measurement else "处理中，请稍后重试")
+    def busy(self, *, allow_measurement=False):
+        if self.job or (self.measurement and not allow_measurement):
+            self.notice("处理中，请稍后重试" if self.job else "测速中，请稍后重试")
             return True
         return False
 
     def submit(self, func, *args):
         self.retry = (func, args) if func in (panel.stop_core, panel.clean_runtime, panel.restart_core) else None
         self.job = self.pool.submit(func, *args)
-        self.message = "处理中…"
+        if not self.measurement:
+            self.message = "处理中…"
 
     def job_result(self):
         try:
@@ -441,12 +442,13 @@ class App:
                     suffix = f"，f 会为 {self.measure_group} 选最快（如有可用结果）" if self.auto_select else ""
                     self.notice(f"已切换 {group} -> {name}（测速{'已结束' if measured else '继续中'}{suffix}）")
                 else:
-                    self.notify(result["message"])
                     if "enabled" in result and result.get("ok"):
                         state = "已开启" if result["enabled"] else "已关闭"
                         self.notice(f"{state}，clash-tui 退出自动生效，./tui.sh 新标签页或 unset 后 source ~/.bashrc", seconds=8)
                         if result["enabled"] and os.environ.get("TMUX"):
                             self.proxy_terminal(tmux_only=True)
+                    if not self.measurement or not result.get("ok"):
+                        self.notify(result["message"])
                 if self.submitted_field and message_level(result["message"]) != "red":
                     i, value = self.submitted_field
                     if self.fields[i] == value:
@@ -790,7 +792,7 @@ class App:
             self.reset_ports()
         elif key in ("up", "down", "next", "prev"):
             self.index = max(0, min(len(PORTS), i + (1 if key in ("down", "next") else -1)))
-        elif self.busy():
+        elif self.busy(allow_measurement=i == len(PORTS)):
             return
         elif i == len(PORTS):
             if key in ("enter", "left", "right", "t"):
