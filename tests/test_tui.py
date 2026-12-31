@@ -195,6 +195,98 @@ class PopupTest(unittest.TestCase):
         from unittest.mock import Mock
         with patch("tui.palette", return_value={}), patch("panel.core_status", return_value={}):
             self.app = tui.App(None, Mock())
+        self.app.height = 12
+
+    def test_group_menu(self):
+        app = self.app
+        app.groups = [{"name": name, "now": "东京", "nodes": [
+            {"name": city, "country": "日本"} for city in ("大阪", "东京")]}
+            for name in ("默认", "视频", "🚀 节点选择")]
+        app.group = "默认"
+        app.query = "隐藏节点"
+        app.refilter()
+        app.index = tui.ACTIONS.index("运行模式")
+        app.handle("j")
+        self.assertEqual(app.items()[app.index], "策略组")
+        for key, expected in [(curses.KEY_LEFT, "🚀 节点选择"), (curses.KEY_RIGHT, "默认"),
+                              (curses.KEY_RIGHT, "视频")]:
+            app.handle(key)
+            self.assertEqual((app.group, app.active["name"]), (expected, expected))
+            self.assertEqual(app.items()[app.index], "策略组")
+        app.handle("\n")
+        self.assertEqual((app.tab, app.group, app.rows[app.index]["name"]), ("节点", "视频", "东京"))
+        app.handle("]")
+        self.assertEqual(app.group, "🚀 节点选择")
+        self.assertEqual([g["now"] for g in app.groups], ["东京"] * 3)
+        app.pool.submit.assert_not_called()
+
+    def test_single_group_and_mode(self):
+        app = self.app
+        app.group = "唯一"
+        app.groups = [{"name": app.group, "nodes": [{"country": "日本", "name": "东京"}]}]
+        app.region = "日本"
+        app.refilter()
+        app.index = tui.ACTIONS.index("策略组")
+        for key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+            app.handle(key)
+            self.assertEqual((app.group, app.region), ("唯一", "日本"))
+        app.pool.submit.assert_not_called()
+        app.handle("k")
+        app.status["run_mode"] = "rule"
+        app.handle(curses.KEY_RIGHT)
+        app.pool.submit.assert_called_once_with(tui.panel.set_mode, "global")
+
+    def test_centered_overlays(self):
+        app = self.app
+        app.notify("错误" * 80)
+        with patch.object(app, "box") as box, patch.object(app, "put"):
+            for app.h, app.w, app.start in [(45, 160, 3), (24, 80, 3), (10, 40, 2)]:
+                for show in (app.popup, app.help_panel, lambda: app.toast("已切换" * 50)):
+                    show()
+                    y, x, h, w = box.call_args.args[:4]
+                    self.assertLessEqual(abs(2*x+w-min(116, app.w-1)), 1)
+                    self.assertLessEqual(abs(2*y+h-(app.start+app.h-2)), 1)
+                    self.assertLessEqual(h, app.frame_height)
+                    self.assertLessEqual(w, app.content_width)
+
+    @patch("panel.system_proxy_status", return_value={"enabled": True, "root": True, "port": 7890})
+    @patch("tui.curses")
+    def test_selected_segments(self, terminal, proxy):
+        terminal.COLORS, terminal.COLOR_PAIRS = 256, 64
+        terminal.color_pair.side_effect = lambda i: i << 8
+        app = self.app
+        app.styles = tui.palette()
+        terminal.init_pair.assert_any_call(1, 231, 25)
+        selected = tui.BOLD | (1 << 8)
+        app.screen = Mock()
+        app.screen.getmaxyx.return_value = (45, 160)
+        app.status = {"running": False}
+        app.group = "🚀 节点选择"
+        app.groups = [{"name": app.group, "now": "东京", "nodes": [
+            {"country": "日本", "name": "东京", "delay": 80},
+            {"country": "美国", "name": "西雅图", "delay": 500}]}]
+        app.refilter()
+        app.logs = ["ERROR 日志"]
+        app.fields[0] = "https://example.org"
+        for app.tab, app.index, parts in [
+                ("状态", 0, ["启动普通代理", "使用本地"]),
+                ("状态", tui.ACTIONS.index("策略组"), ["策略组 ‹ 🚀 节点选择 ›", "← → 切组，Enter 选节点"]),
+                ("节点", 0, ["●", "日本", "80 ms", "━━━", "东京"]),
+                ("测试", 0, [tui.SITES[0][0], "未测"]),
+                ("订阅", 0, [app.fields[0]]), ("设置", 2, ["开", "7890", "打开代理终端"]),
+                ("日志", 0, ["ERROR 日志"])]:
+            app.screen.reset_mock()
+            app.draw()
+            writes = [call.args for call in app.screen.addstr.call_args_list]
+            row = next(y for y, x, text, attr in writes if text == "▶")
+            segments = [(text, attr) for y, x, text, attr in writes
+                        if y == row and text.strip() and text != "│"]
+            for part in ["▶", *parts]:
+                self.assertTrue(any(part in text for text, attr in segments), part)
+            self.assertEqual({attr for text, attr in segments}, {selected})
+            if app.tab == "节点":
+                self.assertIn(("500 ms", app.styles["red", False] | tui.BOLD),
+                              [(text, attr) for y, x, text, attr in writes])
 
     def test_wrap_cells(self):
         self.assertEqual(tui.wrap_cells("a中文b\n\n1234", 3),
@@ -279,7 +371,7 @@ class PopupTest(unittest.TestCase):
             self.assertEqual(app.dialog, "确认")
             self.assertFalse(app.handle(key))
             self.assertEqual(app.dialog, "")
-            self.assertEqual((app.tab, app.index), ("状态", 5))
+            self.assertEqual((app.tab, app.index), ("状态", tui.ACTIONS.index("清理运行文件")))
             app.pool.submit.assert_not_called()
         app.handle("\n")
         app.handle("y")
@@ -314,7 +406,7 @@ class PopupTest(unittest.TestCase):
 
     def test_small_failure_popup(self):
         app = self.app
-        app.h, app.w = 6, 21
+        app.h, app.w = 8, 21
         app.notify("错误" * 20)
         body = []
         with patch.object(app, "box") as box, patch.object(app, "put") as put:
@@ -573,7 +665,7 @@ class ModeMatrixTest(unittest.TestCase):
 
     @patch("tui.curses")
     def test_badges_with_limited_color_pairs(self, terminal):
-        terminal.COLORS, terminal.COLOR_PAIRS = 8, 13
+        terminal.COLORS, terminal.COLOR_PAIRS = 8, 8
         terminal.color_pair.side_effect = lambda i: i << 8
         styles = tui.palette()
         self.assertEqual(styles["normal_badge", False], styles["yellow", False] | tui.REV)
@@ -732,8 +824,8 @@ class RenderTest(unittest.TestCase):
                     self.assertEqual(x-left-tui.cells(label), 2)
 
             top = next(y for y, _, text, _ in writes if text.strip() == "内核操作")
-            actions = [(y, x) for y, x, text, _ in writes if text.startswith(tui.ACTIONS)]
-            self.assertEqual(actions, [(top+8+i, 5) for i in range(6)])
+            actions = [(y, x) for y, x, text, _ in writes if x == 5 and text.startswith(tui.ACTIONS)]
+            self.assertEqual(actions, [(top+8+i, 5) for i in range(len(tui.ACTIONS))])
             self.assertIn((42, 116), [(y, tui.cells(text)) for y, x, text, _ in writes
                                          if x == 0 and text.startswith("╰")])
             self.assertTrue(all(x+tui.cells(text) <= 116 for _, x, text, _ in writes))

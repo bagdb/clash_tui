@@ -18,7 +18,7 @@ import panel
 MAX_CONTENT_WIDTH = 116
 TABS = ("状态", "节点", "订阅", "测试", "设置", "日志")
 MODES = {"rule": "规则", "global": "全局", "direct": "直连"}
-ACTIONS = ("启动普通代理", "启动 TUN（需 root）", "重启", "停止", "运行模式", "清理运行文件")
+ACTIONS = ("启动普通代理", "启动 TUN（需 root）", "重启", "停止", "运行模式", "策略组", "清理运行文件")
 PORTS = ("混合代理端口", "控制端口")
 SUBS = ("订阅链接", "本地文件路径")
 HELP = (
@@ -28,7 +28,7 @@ HELP = (
     ("Enter  r", "确认、刷新（日志跳末尾）"),
     ("弹窗", "切换内核或清理按 y 确认，失败按任意键关闭"),
     ("?  q", "关闭帮助、退出"),
-    ("← → / Enter", "状态 · 切换运行模式"),
+    ("← → / Enter", "状态 · 切模式或切组，Enter 选节点"),
     ("[ ]  ← →", "节点 · 切换组、地区"),
     ("/", "节点 · 搜索，留空清除"),
     ("t / f", "测速 / 测后选最快，中途可 Enter 切换"),
@@ -55,19 +55,27 @@ def palette(use_color=True):
         colors = {"normal": default, "dim": default, "cyan": curses.COLOR_CYAN,
                   "green": curses.COLOR_GREEN, "yellow": curses.COLOR_YELLOW,
                   "red": curses.COLOR_RED}
-        for i, (key, selected) in enumerate(result, 1):
+        # ANSI 0–15 随终端主题变化。256 色下用色立方的纯白和深蓝。
+        white, blue = ((231, 25) if curses.COLORS >= 256 else
+                       (15 if curses.COLORS >= 16 else curses.COLOR_WHITE, curses.COLOR_BLUE))
+        try:
+            curses.init_pair(1, white, blue)
+            for key in styles:
+                result[key, True] = curses.color_pair(1) | BOLD
+        except curses.error:
+            pass
+        for i, (key, fg) in enumerate(colors.items(), 2):
             if i >= curses.COLOR_PAIRS:
                 break
             try:
-                fg = curses.COLOR_WHITE if selected else colors[key]
-                curses.init_pair(i, fg, curses.COLOR_BLUE if selected else background)
-                result[key, selected] = curses.color_pair(i) | (BOLD if selected else DIM if key == "dim" else 0)
+                curses.init_pair(i, fg, background)
+                result[key, False] = curses.color_pair(i) | (DIM if key == "dim" else 0)
             except curses.error:
                 break
         # 固定文字和底色，避免反显时文字沿用终端的默认背景色。
         for i, (key, fg, bg) in enumerate((
                 ("normal_badge", curses.COLOR_BLACK, curses.COLOR_YELLOW),
-                ("tun_badge", curses.COLOR_WHITE, curses.COLOR_MAGENTA)), len(result) + 1):
+                ("tun_badge", curses.COLOR_WHITE, curses.COLOR_MAGENTA)), len(colors) + 2):
             if i >= curses.COLOR_PAIRS:
                 break
             try:
@@ -343,7 +351,7 @@ class App:
         self.pending = {}
         self.results = {}
         self.screen, self.pool = screen, pool
-        self.w = 0
+        self.w = self.start = 0
         self.tab = TABS[0]
         self.status = panel.core_status()
         self.groups = []
@@ -376,6 +384,12 @@ class App:
         if self.region not in self.regions:
             self.region = "全部"
         self.rows = filter_nodes(nodes, self.query, self.region)
+
+    def cycle_group(self, step):
+        if len(self.groups) > 1:
+            self.group = cycle([g["name"] for g in self.groups], self.group, step)
+            self.region = "全部"
+            self.refilter()
 
     def notify(self, message):
         if message_level(message) == "red":
@@ -591,6 +605,8 @@ class App:
 
     def field(self, y, x, w, title, value, focus):
         self.box(y, x, 3, w, title, focus, True)
+        if focus:
+            self.put(y+1, x+1, " " * (w-2), selected=True)
         tail = input_tail(value, w-5)
         pos = self.put(y+1, x+2, tail, end=x+w-2, selected=focus)
         if focus and w >= 5:
@@ -598,6 +614,8 @@ class App:
 
     def proxy_field(self, y, title, focus):
         self.box(y, 2, 3, self.content_width-4, title, focus, True)
+        if focus:
+            self.put(y+1, 3, " " * (self.content_width-6), selected=True)
         end = self.content_width-4
         try:
             proxy = panel.system_proxy_status()
@@ -701,7 +719,7 @@ class App:
             self.put(self.h-2, 16, "节点 " + node)
         descriptions = ("使用本地 HTTP / SOCKS 端口", "通过虚拟网卡接管流量",
                         "重新加载配置并启动", "结束当前内核进程",
-                        "← →  切换规则、全局或直连", "删除配置、订阅、缓存和日志")
+                        "← →  切换规则、全局或直连", "← → 切组，Enter 选节点", "删除配置、订阅、缓存和日志")
         for i, label in enumerate(ACTIONS):
             row = y+i-self.top
             if not y <= row < self.h-3:
@@ -710,12 +728,16 @@ class App:
             if selected:
                 self.put(row, 1, " "*(w-2), selected=True)
             self.put(row, 2, "▶" if selected else "○", "cyan", BOLD, selected=selected)
-            if i == 4:
+            if label == "运行模式":
                 label += f" ‹ {mode} ›"
-            self.put(row, 5, label, attr=BOLD if selected else 0, end=w-1, selected=selected)
+            divider = 26
+            if label == "策略组":
+                divider = min(44, w-27) if w >= 56 else w-1
+                label += f" ‹ {clip(self.group or '—', divider-17)} ›"
+            self.put(row, 5, label, end=divider, selected=selected)
             desc = descriptions[i] if w >= 56 else ("本地端口", "虚拟网卡", "重载配置",
-                                                     "结束进程", "← → 切换", "需确认")[i]
-            self.put(row, 26, "│ " + desc, "normal" if selected else "dim",
+                                                     "结束进程", "← → 切换", "", "需确认")[i]
+            self.put(row, divider, "│ " + desc, "normal" if selected else "dim",
                      end=w-1, selected=selected)
 
     def form(self):
@@ -839,13 +861,16 @@ class App:
             else:
                 write(3, log_tail(row, self.log_offset), log_level(row), BOLD if selected else 0)
 
+    def centered(self, w, h):
+        return (self.content_width-w)//2, self.start + (self.frame_height-h)//2
+
     def help_panel(self):
-        w, h = min(60, self.w-1), min(len(HELP)+2, self.h)
-        x, y = (self.w-1-w)//2, (self.h-h)//2
+        w, h = min(60, self.content_width), min(len(HELP)+2, self.frame_height)
+        x, y = self.centered(w, h)
         self.box(y, x, h, w, "快捷键  /  ? 关闭", True, True)
         for i, (key, desc) in enumerate(HELP[:max(0, h-2)]):
             self.put(y+1+i, x+2, key, "cyan", BOLD, x+w-1)
-            self.put(y+1+i, x+18, "│", "dim")
+            self.put(y+1+i, x+18, "│", "dim", end=x+w-1)
             self.put(y+1+i, x+20, desc, end=x+w-1)
 
     def popup(self):
@@ -866,13 +891,13 @@ class App:
             title, color = "确认清理", "cyan"
             body = "将停止内核并删除配置、订阅、缓存和日志，保留内核与 Geo 数据。"
             hint = "y 确认清理 / 其他键取消"
-        w = min(68, self.w-1)
+        w = min(68, self.content_width)
         width = max(2, w-4)
         lines = wrap_cells(body, width)
         if cells(hint) > width:
             hint = "任意键关闭" if self.failure else "y确认 其余取消"
-        h = min(self.h, len(lines)+5)
-        x, y = (self.w-1-w)//2, (self.h-h)//2
+        h = min(self.frame_height, len(lines)+5)
+        x, y = self.centered(w, h)
         capacity = max(1, h-4)
         pages = (len(lines)+capacity-1)//capacity
         page = int((time.monotonic()-self.popup_start)//5) % pages
@@ -885,10 +910,10 @@ class App:
             self.put(y+h-2, x+max(2, (w-cells(hint))//2), hint, color, BOLD, x+w-1)
 
     def toast(self, message):
-        w = min(self.w-1, 68, max(24, cells(message)+6))
-        lines = wrap_cells(message, w-4)[:max(0, self.h-2)]
+        w = min(self.content_width, 68, max(24, cells(message)+6))
+        lines = wrap_cells(message, w-4)[:max(0, self.frame_height-2)]
         h = len(lines)+2
-        x, y = (self.w-1-w)//2, (self.h-h)//2
+        x, y = self.centered(w, h)
         self.cursor = None
         self.box(y, x, h, w, "提示", clear=True, color=message_level(message))
         for i, line in enumerate(lines):
@@ -898,6 +923,8 @@ class App:
         self.h, self.w = self.screen.getmaxyx()
         self.start = 3 if self.h >= 14 else 2
         self.height = max(1, self.frame_height - 2)
+        if self.tab == "状态" and self.h >= 20 and self.w >= 60:
+            self.height -= 7  # 状态卡片和端口框
         self.screen.erase()
         self.cursor = None
         mode = MODES.get(self.status.get("run_mode"), "—")
@@ -937,18 +964,23 @@ class App:
             hint = f"Tab 切页 {action} ? 帮助 q 退出"
             if self.tab == "日志":
                 hint = "←→/hl 横滚 r 刷新 Tab 切页 q 退出"
+        if self.tab == "状态" and self.index == ACTIONS.index("策略组") and self.w < 57:
+            hint = "← → 切组，Enter 选节点"
         x = 1
         for i, token in enumerate(hint.split()):
             x = self.put(self.h-1, x, token+" ", "dim" if i%2 else "cyan", 0 if i%2 else BOLD)
-        if self.failure or self.dialog == "确认":
+        if self.frame_height < 3 or self.content_width < 5:
+            self.cursor = None
+        elif self.failure or self.dialog == "确认":
             self.cursor = None
             self.popup()
         elif self.dialog == "帮助":
             self.cursor = None
             self.help_panel()
         elif self.dialog == "搜索":
-            w = min(64, self.w-3)
-            self.field((self.h-3)//2, (self.w-w)//2, w, "搜索节点 · 留空清除", self.value, True)
+            w = min(64, self.content_width)
+            x, y = self.centered(w, 3)
+            self.field(y, x, w, "搜索节点 · 留空清除", self.value, True)
         elif not self.dialog:
             if time.monotonic() < self.notice_until:
                 self.toast(self.notice_text)
@@ -988,11 +1020,20 @@ class App:
     def action(self, key):
         i = self.index
         if self.tab == "状态":
-            if i == 4:
+            if ACTIONS[i] == "策略组":
+                if key in ("left", "right"):
+                    self.cycle_group(1 if key == "right" else -1)
+                elif key == "enter":
+                    self.tab, self.query, self.region = "节点", "", "全部"
+                    self.refilter()
+                    self.top = 0
+                    self.index = next((i for i, node in enumerate(self.rows)
+                                       if node["name"] == self.active.get("now")), 0)
+            elif ACTIONS[i] == "运行模式":
                 mode = cycle(tuple(MODES), self.status.get("run_mode"), -1 if key == "left" else 1)
                 self.submit(panel.set_mode, mode)
             elif key == "enter":
-                if i == 5:
+                if ACTIONS[i] == "清理运行文件":
                     self.dialog = "确认"
                     self.popup_start = time.monotonic()
                 elif i < 2:
@@ -1128,15 +1169,16 @@ class App:
         elif self.tab == "节点" and key in ("[", "]", "left", "right"):
             if key in ("left", "right"):
                 self.region = cycle(self.regions, self.region, 1 if key == "right" else -1)
-            elif self.groups:
-                self.group = cycle([g["name"] for g in self.groups], self.group, 1 if key == "]" else -1)
-                self.region = "全部"
+                self.refilter()
+            else:
+                self.cycle_group(1 if key == "]" else -1)
             self.index = self.top = 0
-            self.refilter()
+        elif self.tab == "状态" and self.index == ACTIONS.index("策略组"):
+            self.action(key)
         elif self.tab == "节点" and key == "enter" and not self.job:
             self.action(key)
         elif (key == "enter" or self.tab == "节点" and key in ("t", "f")
-              or self.tab == "状态" and self.index == 4 and key in ("left", "right")):
+              or self.tab == "状态" and self.index == ACTIONS.index("运行模式") and key in ("left", "right")):
             if not self.busy():
                 self.action(key)
 
