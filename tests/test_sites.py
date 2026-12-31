@@ -16,9 +16,9 @@ class SiteTests(unittest.TestCase):
 
     def test_results(self):
         self.assertEqual(tui.site_class(None), "fail")
-        self.assertEqual(tui.site_class(404), "ok")
+        self.assertEqual(tui.site_class(404), "error")
         self.assertEqual(tui.site_class(403), "blocked")
-        self.assertEqual(tui.site_result(403, 150), ("150 ms HTTP 403 可达但受限", "yellow"))
+        self.assertEqual(tui.site_result(403, 150), ("! 受限 150 ms HTTP 403", "yellow"))
         self.assertEqual(tui.site_result(200, 149)[1], "green")
         self.assertEqual(tui.site_result(200, 401)[1], "red")
 
@@ -28,14 +28,14 @@ class SiteTests(unittest.TestCase):
     def test_proxy(self, send, bypass):
         send.return_value.__enter__.return_value.status = 403
         result, _ = tui.probe_site("https://chatgpt.com")
-        self.assertIn("HTTP 403 可达但受限", result)
+        self.assertIn("HTTP 403", result)
         request, = send.call_args[0]
         self.assertEqual(request.host, "127.0.0.1:8123")
         self.assertEqual(request._tunnel_host, "chatgpt.com")
         self.assertEqual(request.get_method(), "GET")
         self.assertEqual(request.timeout, 8)
         send.side_effect = URLError(TimeoutError())
-        self.assertEqual(tui.probe_site("https://x.com"), ("失败：超时", "red"))
+        self.assertEqual(tui.probe_site("https://x.com"), ("✗ 失败：超时", "red"))
 
     @patch("tui.palette", return_value={})
     @patch("panel.core_status", return_value={"running": False})

@@ -107,8 +107,8 @@ class NavigationTest(unittest.TestCase):
         best = tui.measure(list("098765431"), events, threading.Event())
         tui.select_fastest("组", best)
         select.assert_called_once_with("组", "1")
-        self.assertEqual(events.get_nowait()[1], "测速 8/9")
-        self.assertEqual(events.get_nowait()[1], "测速 9/9")
+        self.assertEqual(events.get_nowait()[1], "测速中 8/9")
+        self.assertEqual(events.get_nowait()[1], "测速中 9/9")
 
     @patch("panel.controller_api")
     def test_group_path(self, api):
@@ -178,7 +178,7 @@ class DisplayTest(unittest.TestCase):
         app.start, app.h, app.w = 3, 24, 80
         with patch.object(app, "box"), patch.object(app, "put") as put:
             app.form()
-            put.assert_any_call(5, 4, "https://q?j", end=75)
+            put.assert_any_call(5, 4, "https://q?j", end=75, selected=True)
         app.handle("\x1b")
         self.assertEqual(app.fields[0], "")
         app.handle("\n")
@@ -400,7 +400,7 @@ class MeasurementTest(unittest.TestCase):
     def test_system_proxy_during_measurement(self, terminal):
         app = self.app
         measurement = self.start()
-        progress = app.message
+        progress = app.measure_status
         app.tab, app.index = "设置", len(tui.PORTS)
         with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)), \
                 patch.dict("os.environ", TMUX=""):
@@ -415,7 +415,7 @@ class MeasurementTest(unittest.TestCase):
                 app.poll()
                 self.assertIsNone(app.job)
                 self.assertIn("已开启" if enabled else "已关闭", app.notice_text)
-                self.assertEqual(app.message, progress)
+                self.assertEqual(app.measure_status, progress)
                 self.assertIs(app.measurement, measurement)
                 self.assertFalse(measurement.done())
             app.handle("t")
@@ -426,8 +426,43 @@ class MeasurementTest(unittest.TestCase):
             app.poll()
             app.refresh.result(timeout=2)
         self.assertIsNone(app.measurement)
-        self.assertIn("测速完成", app.message)
+        self.assertIn("测速完成", app.measure_status)
         self.assertIn("已开启", app.notice_text)
+
+    @patch("tui.snapshot", return_value=({"running": False}, []))
+    @patch("panel.select_node")
+    def test_inline_fastest(self, select, snapshot):
+        self.check_inline("f")
+
+    @patch("tui.snapshot", return_value=({"running": False}, []))
+    def test_inline_measure(self, snapshot):
+        self.check_inline("t")
+
+    def check_inline(self, key):
+        app = self.app
+        app.screen = Mock()
+        app.screen.getmaxyx.return_value = 24, 80
+        app.styles = tui.palette(False)
+        app.status = {"running": False}
+        for node in app.rows:
+            node["delay"] = None
+        app.toast, app.popup = Mock(), Mock()
+        measurement = self.start(key)
+        self.assertEqual(app.measure_status, "测速中 8/9")
+        app.draw()
+        self.release.set()
+        measurement.result(timeout=2)
+        app.poll()
+        if key == "f":
+            app.draw()
+            app.job.result(timeout=2)
+            app.poll()
+        app.draw()
+        self.assertIn("测速完成", app.measure_status)
+        self.assertIn("最快", app.measure_status)
+        self.assertEqual((app.failure, app.dialog, app.notice_until), ("", "", 0))
+        app.toast.assert_not_called()
+        app.popup.assert_not_called()
 
     def test_repeat_and_busy(self):
         app = self.app
@@ -560,12 +595,103 @@ class ModeMatrixTest(unittest.TestCase):
 
 
 class RenderTest(unittest.TestCase):
+    def test_log_tail(self):
+        for glyph in ("中", "😀", "界\u0301"):
+            self.assertEqual(tui.log_tail("a"+glyph+"b", 2), " b")
+            self.assertEqual(tui.log_tail("a"+glyph+"b", 3), "b")
+            self.assertEqual(tui.clip("a"+glyph+"b", 2), "a")
+
+    @patch.dict("os.environ", NO_COLOR="1")
+    @patch("panel.core_status", return_value={"running": False, "run_mode": "rule"})
+    def test_log_scroll(self, status):
+        screen = Mock()
+        screen.getmaxyx.return_value = 10, 40
+        app = tui.App(screen, None)
+        self.addCleanup(app.measure_pool.shutdown)
+        app.tab = "日志"
+        app.logs = ["短", "a"*7 + "😀" + "中"*20 + "END"]
+        app.index = 1
+        app.draw()
+        for key, expected in ((curses.KEY_RIGHT, 8), ("l", 16), ("h", 8),
+                              (curses.KEY_LEFT, 0), ("h", 0)):
+            app.handle(key)
+            self.assertEqual(app.log_offset, expected)
+        for _ in range(5):
+            app.handle("l")
+        self.assertEqual(app.log_offset, 52-34)
+        screen.reset_mock()
+        app.draw()
+        writes = [call.args for call in screen.addstr.call_args_list]
+        self.assertIn((4, 3, " "+"中"*15+"END", app.styles["normal", True]), writes)
+        self.assertIn("横滚 18", "".join(v[2] for v in writes))
+        footer = "".join(v[2] for v in writes if v[0] == 9)
+        self.assertIn("←→/hl 横滚", footer)
+        self.assertIn("q 退出", footer)
+        app.logs = ["x"*37]
+        self.assertEqual(app.log_offset, 3)
+        with patch("panel.tail_log", return_value="短"):
+            app.handle("r")
+        self.assertEqual(app.log_offset, 0)
+        app.tab, app.index = "状态", 4
+        with patch.object(app, "submit") as submit:
+            for key, step in ((curses.KEY_LEFT, -1), (curses.KEY_RIGHT, 1)):
+                app.handle(key)
+                submit.assert_called_with(tui.panel.set_mode, tui.cycle(tuple(tui.MODES), "rule", step))
+
+    @patch("tui.curses")
+    def test_selection(self, terminal):
+        terminal.COLORS, terminal.COLOR_PAIRS = 8, 64
+        terminal.color_pair.side_effect = lambda i: i << 8
+        styles = tui.palette()
+        for key in ("normal", "dim", "cyan", "green", "yellow", "red"):
+            attr = styles[key, True]
+            self.assertTrue(attr & tui.BOLD)
+            self.assertFalse(attr & (tui.DIM | tui.REV))
+            terminal.init_pair.assert_any_call((attr ^ tui.BOLD) >> 8,
+                                               terminal.COLOR_WHITE, terminal.COLOR_BLUE)
+
+    @patch.dict("os.environ", NO_COLOR="1")
+    @patch("panel.core_status", return_value={"running": False})
+    @patch("panel.system_proxy_status", return_value={"enabled": False, "root": True, "port": 7890})
+    def test_frames(self, proxy, status):
+        screen = Mock()
+        app = tui.App(screen, None)
+        self.addCleanup(app.measure_pool.shutdown)
+        app.refilter()
+        app.rows = [dict(name="节点"*80, country="中国", delay=10)] * 90
+        app.logs = ["日志"*80] * 90
+        for h, w in ((45, 160), (24, 80), (10, 40)):
+            screen.getmaxyx.return_value = h, w
+            start = 3 if h >= 14 else 2
+            width = min(116, w-1)
+            for app.tab in tui.TABS:
+                with self.subTest(tab=app.tab, size=(h, w)), patch.object(app, "box", wraps=app.box) as box:
+                    screen.reset_mock()
+                    app.index = len(app.items())-1
+                    app.draw()
+                    self.assertEqual(box.call_args_list[0].args[:4], (start, 0, h-start-2, width))
+                    writes = [call.args for call in screen.addstr.call_args_list]
+                    for y, x, part, _ in writes:
+                        self.assertTrue(0 <= y < h and 0 <= x and x+tui.cells(part) < w)
+                    if app.tab in ("节点", "日志"):
+                        self.assertEqual(app.top, 90-app.height)
+                        self.assertIn((h-4, width-2, "█"), [v[:3] for v in writes])
+
     def test_site_display(self):
         for result, prefix, tone in (
-            (tui.site_result(200, 502), "✓ 可达", "green"),
+            (tui.site_result(200, 100), "✓ 可达", "green"),
+            (tui.site_result(200, 300), "✓ 可达", "yellow"),
+            (tui.site_result(200, 800), "✓ 可达", "red"),
+            (tui.site_result(302, 20), "! 非200", "yellow"),
+            (tui.site_result(404, 20), "✗ 异常", "red"),
+            (tui.site_result(421, 20), "✗ 异常", "red"),
+            (tui.site_result(503, 20), "✗ 异常", "red"),
             (tui.site_result(403, 23), "! 受限", "yellow"),
             (tui.site_result(reason="超时"), "✗ 失败", "red"),
         ):
+            self.assertEqual(tui.site_display(*result), result)
+            if prefix != "✓ 可达":
+                self.assertNotIn("可达", result[0])
             label, color = tui.site_display(*result, compact=True)
             self.assertTrue(label.startswith(prefix))
             self.assertEqual(color, tone)
@@ -607,11 +733,11 @@ class RenderTest(unittest.TestCase):
 
             top = next(y for y, _, text, _ in writes if text.strip() == "内核操作")
             actions = [(y, x) for y, x, text, _ in writes if text.startswith(tui.ACTIONS)]
-            self.assertEqual(actions, [(top+2+i, 5) for i in range(6)])
-            self.assertIn((top+9, 116), [(y, tui.cells(text)) for y, x, text, _ in writes
+            self.assertEqual(actions, [(top+8+i, 5) for i in range(6)])
+            self.assertIn((42, 116), [(y, tui.cells(text)) for y, x, text, _ in writes
                                          if x == 0 and text.startswith("╰")])
             self.assertTrue(all(x+tui.cells(text) <= 116 for _, x, text, _ in writes))
-            self.assertIn((top+2, 26), [(y, x) for y, x, text, _ in writes
+            self.assertIn((top+8, 26), [(y, x) for y, x, text, _ in writes
                                         if text.startswith("│ 使用本地")])
 
     @patch.dict("os.environ", NO_COLOR="1")

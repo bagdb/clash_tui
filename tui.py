@@ -43,7 +43,7 @@ BOLD, DIM, REV = curses.A_BOLD, curses.A_DIM, curses.A_REVERSE
 def palette(use_color=True):
     styles = {"normal": 0, "cyan": BOLD, "green": BOLD, "yellow": BOLD,
               "red": REV | BOLD, "dim": DIM}
-    result = {(key, selected): attr | (REV if selected else 0)
+    result = {(key, selected): (REV | BOLD) if selected else attr
               for key, attr in styles.items() for selected in (False, True)}
     if use_color and curses.has_colors() and curses.COLORS >= 8:
         try:
@@ -59,9 +59,9 @@ def palette(use_color=True):
             if i >= curses.COLOR_PAIRS:
                 break
             try:
-                fg = curses.COLOR_WHITE if selected and key in ("normal", "dim") else colors[key]
+                fg = curses.COLOR_WHITE if selected else colors[key]
                 curses.init_pair(i, fg, curses.COLOR_BLUE if selected else background)
-                result[key, selected] = curses.color_pair(i) | (DIM if key == "dim" else 0)
+                result[key, selected] = curses.color_pair(i) | (BOLD if selected else DIM if key == "dim" else 0)
             except curses.error:
                 break
         # 固定文字和底色，避免反显时文字沿用终端的默认背景色。
@@ -81,6 +81,7 @@ def palette(use_color=True):
 
 
 def delay_level(ms, tested=False):
+    # 沿用 f3fb867 的有效延迟分级：<150 ms 绿，150–400 ms 黄，>400 ms 红。
     if ms is None and not tested:
         return "dim"
     if not ms or ms < 0 or ms > 400:
@@ -105,15 +106,24 @@ SITES = (
 def site_class(code):
     if code is None:
         return "fail"
-    return "blocked" if code in (401, 403, 429, 451) else "ok"
+    if code == 200:
+        return "ok"
+    if 300 <= code < 400:
+        return "redirect"
+    return "blocked" if code in (401, 403, 429, 451) else "error"
 
 
 def site_result(code=None, ms=None, reason=""):
     kind = site_class(code)
     if kind == "fail":
-        return f"失败：{reason}", "red"
-    note = " 可达但受限" if kind == "blocked" else (" 可达" if code >= 400 else "")
-    return f"{ms} ms HTTP {code}{note}", delay_level(ms)
+        return f"✗ 失败：{reason}", "red"
+    label, color = {
+        "ok": ("✓ 可达", delay_level(ms)),
+        "redirect": ("! 非200", "yellow"),
+        "blocked": ("! 受限", "yellow"),
+        "error": ("✗ 异常", "red"),
+    }[kind]
+    return f"{label} {ms} ms HTTP {code}", color
 
 
 class LocalProxy(urllib.request.ProxyHandler):
@@ -190,15 +200,11 @@ def log_level(line):
 
 
 def site_display(result, color, compact=False):
-    if result.startswith("失败"):
-        return "✗ " + result, "red"
-    if " HTTP " not in result:
+    if color in ("dim", "cyan"):
         return "○ " + result, color
-    blocked = result.endswith("可达但受限")
-    detail = result.split(" 可达")[0]
     if compact:
-        detail = detail.replace(" ms HTTP ", "ms ")
-    return ("! 受限 " if blocked else "✓ 可达 ") + detail, "yellow" if blocked else "green"
+        result = result.replace(" ms HTTP ", "ms ")
+    return result, color
 
 
 def wrap_cells(text, width):
@@ -265,6 +271,18 @@ def viewport(index, top, count, height):
     return index, top
 
 
+def log_tail(line, offset):
+    if not offset:
+        return line
+    for i, char in enumerate(line):
+        size = char_width(char)
+        if offset <= 0 and size:
+            # Keep the remaining cell of a partially hidden wide glyph blank.
+            return " " * -offset + line[i:]
+        offset -= size
+    return ""
+
+
 def clip(line, width):
     out = []
     for char in line:
@@ -305,7 +323,7 @@ def measure(names, events, cancel):
             delay = row["delay"]
             if delay and delay > 0 and (best is None or delay < best["delay"]):
                 best = row
-        events.put((batch, f"测速 {start + len(batch)}/{len(names)}"))
+        events.put((batch, f"测速中 {start + len(batch)}/{len(names)}"))
     return best
 
 
@@ -317,7 +335,8 @@ def select_fastest(group, best):
 class App:
     def __init__(self, screen, pool, probes=None):
         self.measure_pool = ThreadPoolExecutor(max_workers=1)
-        self.measurement = None
+        self.measurement = self.fastest_job = None
+        self.measure_status = ""
         self.selection = None
         self.notice_until = 0
         self.probes = probes
@@ -332,6 +351,7 @@ class App:
         self.failure = self.refresh_error = ""
         self.submitted_field = None
         self.region = "全部"
+        self.log_offset = 0
         self.rows, self.logs = [], []
         self.delays = {}
         self.index = self.top = 0
@@ -481,7 +501,7 @@ class App:
         measured = self.measurement and self.measurement.done()
         while not self.events.empty():
             batch, progress = self.events.get_nowait()
-            self.notify(progress)
+            self.measure_status = progress
             self.delays.update(((self.measure_group, n["name"]), n["delay"]) for n in batch)
         if self.job and self.job.done():
             try:
@@ -501,7 +521,9 @@ class App:
                         self.notice(f"{state}，clash-tui 退出自动生效，./tui.sh 新标签页或 unset 后 source ~/.bashrc", seconds=8)
                         if result["enabled"] and os.environ.get("TMUX"):
                             self.proxy_terminal(tmux_only=True)
-                    if not self.measurement or not result.get("ok"):
+                    if self.job is self.fastest_job:
+                        self.measure_status = result["message"]
+                    elif not self.measurement or not result.get("ok"):
                         self.notify(result["message"])
                 if self.submitted_field and message_level(result["message"]) != "red":
                     i, value = self.submitted_field
@@ -511,20 +533,27 @@ class App:
                     self.reset_ports()
                     self.status["port"] = panel.MIXED_PORT
             except Exception as error:
+                if self.job is self.fastest_job:
+                    self.measure_status = ""
                 self.notify(f"失败：{error}")
             self.submitted_field = None
+            if self.job is self.fastest_job:
+                self.fastest_job = None
             self.job = self.selection = None
             self.due = 0
         # 手动切换先完成，再提交 f 的最终切换。
         if measured and not self.job:
             try:
+                self.measure_status = ""
                 best = self.measurement.result()
                 if not best:
                     self.notify("测速完成，无可用结果")
                 elif self.auto_select:
                     self.submit(select_fastest, self.measure_group, best)
+                    self.fastest_job = self.job
+                    self.measure_status = "正在切换到最快节点…"
                 else:
-                    self.notify(f"{self.measure_group} 测速完成，最快 {best['name']}  {best['delay']} ms")
+                    self.measure_status = f"测速完成，最快 {best['delay']} ms  {best['name']}（{self.measure_group}）"
             except Exception as error:
                 self.notify(f"测速失败：{error}")
             self.measurement = None
@@ -540,7 +569,7 @@ class App:
         if 0 <= y < self.h and 0 <= x < limit:
             part = clip(line, limit - x)
             try:
-                self.screen.addstr(y, x, part, self.styles[color, selected] | attr)
+                self.screen.addstr(y, x, part, self.styles[color, selected] | (0 if selected else attr))
             except curses.error:
                 pass
             return x + cells(part)
@@ -563,7 +592,7 @@ class App:
     def field(self, y, x, w, title, value, focus):
         self.box(y, x, 3, w, title, focus, True)
         tail = input_tail(value, w-5)
-        pos = self.put(y+1, x+2, tail, end=x+w-2)
+        pos = self.put(y+1, x+2, tail, end=x+w-2, selected=focus)
         if focus and w >= 5:
             self.cursor = y+1, pos
 
@@ -573,16 +602,16 @@ class App:
         try:
             proxy = panel.system_proxy_status()
         except (OSError, RuntimeError):
-            self.put(y+1, 4, "读取失败", "red", BOLD, end)
+            self.put(y+1, 4, "读取失败", "red", BOLD, end, selected=focus)
             return
         enabled = proxy["enabled"]
         user = "root" if proxy["root"] else proxy["home"]
         x = self.put(y+1, 4, " 开 " if enabled else " 关 ",
-                     "green" if enabled else "dim", BOLD | REV if enabled else REV, end)
-        x = self.put(y+1, x, f" · {proxy['port'] or panel.MIXED_PORT} · ", end=end)
-        x = self.put(y+1, x, " t " if enabled else " Enter ", "cyan", BOLD | REV, end)
-        x = self.put(y+1, x, " 打开代理终端" if enabled else " 开启后新标签页自动走代理", end=end)
-        self.put(y+1, x, f" · {user}", "dim", end=end)
+                     "green" if enabled else "dim", BOLD | REV if enabled else REV, end, selected=focus)
+        x = self.put(y+1, x, f" · {proxy['port'] or panel.MIXED_PORT} · ", end=end, selected=focus)
+        x = self.put(y+1, x, " t " if enabled else " Enter ", "cyan", BOLD | REV, end, selected=focus)
+        x = self.put(y+1, x, " 打开代理终端" if enabled else " 开启后新标签页自动走代理", end=end, selected=focus)
+        self.put(y+1, x, f" · {user}", "dim", end=end, selected=focus)
 
     def header(self, mode):
         s = self.status
@@ -625,10 +654,11 @@ class App:
 
     @property
     def content_width(self):
-        # 长节点名和日志可用整行，弹窗仍按真实终端尺寸定位。
-        if self.tab in ("节点", "日志"):
-            return self.w-1
         return min(self.w-1, MAX_CONTENT_WIDTH)
+
+    @property
+    def frame_height(self):
+        return self.h - self.start - 2
 
     def dashboard(self, mode):
         s = self.status
@@ -641,7 +671,11 @@ class App:
             switch, color = "未知", "yellow"
         y, w = self.start, self.content_width
         roomy = self.h >= 20 and w >= 59
+        title = "内核操作" if roomy else f"{mode}  代理 {port}  控制 {panel.CONTROLLER_PORT}"
+        self.box(y, 0, self.frame_height, w, title, True)
+        y += 1
         if roomy:
+            w -= 2
             col = (w+1)//3
             cards = (
                 ("内核运行", ("异常" if s.get("abnormal") else
@@ -651,30 +685,26 @@ class App:
                 ("系统代理", switch, color, "设置页切换"),
             )
             for i, (title, value, tone, detail) in enumerate(cards):
-                x = i*col
-                width = col-1 if i < 2 else w-x
+                x = 1+i*col
+                width = col-1 if i < 2 else w+1-x
                 self.box(y, x, 4, width, title, True)
                 self.put(y+1, x+3, value, tone, BOLD)
                 self.put(y+2, x+3, detail, "dim", end=x+width-1)
             y += 4
-            self.box(y, 0, 3, w, "本地端口  /  当前节点", True)
+            self.box(y, 1, 3, w, "本地端口  /  当前节点", True)
             x = self.put(y+1, 3, f"代理 {port}   控制 {panel.CONTROLLER_PORT}   │   ")
             self.put(y+1, x, node, "green", BOLD, w-2)
             y += 3
-            title = "内核操作"
+            w += 2
         else:
-            title = f"{mode}  代理 {port}  控制 {panel.CONTROLLER_PORT}"
             self.put(self.h-2, 1, "系统代理 " + switch, color, BOLD)
             self.put(self.h-2, 16, "节点 " + node)
-        height = min(self.h-y-2, len(ACTIONS)+4)
-        self.box(y, 0, height, w, title, True)
         descriptions = ("使用本地 HTTP / SOCKS 端口", "通过虚拟网卡接管流量",
                         "重新加载配置并启动", "结束当前内核进程",
                         "← →  切换规则、全局或直连", "删除配置、订阅、缓存和日志")
-        pad = int(height >= len(ACTIONS)+4)
         for i, label in enumerate(ACTIONS):
-            row = y+1+pad+i-self.top
-            if not y < row < y+height-1:
+            row = y+i-self.top
+            if not y <= row < self.h-3:
                 continue
             selected = i == self.index
             if selected:
@@ -699,7 +729,7 @@ class App:
             fields = self.fields
             title = "订阅导入 · 留空复用" if self.status.get("subscription_saved") else "订阅导入 · 尚未保存链接"
             note = "本地导入后，运行中的内核需手动重启"
-        available = self.h-self.start-4
+        available = self.frame_height - 2
         if available < 3 or self.w < 11:
             if self.start < self.h-2:
                 self.put(self.start, 0, "请放大窗口", "dim")
@@ -718,16 +748,14 @@ class App:
                 lines = wrap_cells(saved, w-8)[:space-3]
             else:
                 note = saved
-        if lines:
-            rows += len(lines)+2
-        self.box(self.start, 0, rows+2+int(space > 0), w, title, True)
+        self.box(self.start, 0, self.frame_height, w, title, True)
         y = self.start+1
         for i, label in enumerate(self.items()):
             focus = i == self.index
             if compact and not focus:
                 continue
             if focus:
-                self.put(y+1, 1, "▶", "cyan", BOLD)
+                self.put(y+1, 1, "▶", "cyan", BOLD, selected=True)
             if self.tab == "设置" and i == len(PORTS):
                 self.proxy_field(y, label, focus)
             else:
@@ -747,14 +775,15 @@ class App:
         n = len(items)
         compact = self.w < 68
         if self.tab == "节点":
-            width = max(4, (self.w-22)//3)
+            width = max(4, (self.content_width-22)//3)
             info = (f"组 {clip(self.group, width) or '—'}  地区 {clip(self.region, width)}"
                     f"  搜索 {self.query or '—'}")
         elif self.tab == "测试":
             info = (f"本机代理 127.0.0.1:{panel.MIXED_PORT}" if self.status.get("running")
                     else "内核未运行，请先在状态页启动内核")
         elif self.tab == "日志":
-            info = "日志   r 刷新至末尾"
+            self.scroll_log(0)
+            info = f"日志 横滚 {self.log_offset}  r 刷新至末尾"
         title = f"{self.index+bool(n)}/{n}  {info}"
         w = self.content_width
         lines = []
@@ -764,7 +793,7 @@ class App:
                 msg = "本组无直属节点，请用 [ ] 切换到其他策略组"
             lines = wrap_cells(msg, w-4)[:self.height]
         rows = min(self.height, n or len(lines))
-        self.box(self.start, 0, rows+2, w, title, True)
+        self.box(self.start, 0, self.frame_height, w, title, True)
         if not n:
             for j, part in enumerate(lines):
                 self.put(self.start+1+j, 2, part, "dim", end=w-2)
@@ -808,7 +837,7 @@ class App:
                     write(19, urlsplit(url).netloc, "dim")
                 write(17 if compact else 40, result, color, BOLD)
             else:
-                write(3, row, log_level(row), BOLD if selected else 0)
+                write(3, log_tail(row, self.log_offset), log_level(row), BOLD if selected else 0)
 
     def help_panel(self):
         w, h = min(60, self.w-1), min(len(HELP)+2, self.h)
@@ -868,7 +897,7 @@ class App:
     def draw(self):
         self.h, self.w = self.screen.getmaxyx()
         self.start = 3 if self.h >= 14 else 2
-        self.height = max(1, self.h-self.start-4)
+        self.height = max(1, self.frame_height - 2)
         self.screen.erase()
         self.cursor = None
         mode = MODES.get(self.status.get("run_mode"), "—")
@@ -883,6 +912,8 @@ class App:
             self.listing(items)
         if self.tab != "状态" or self.h >= 20 and self.w >= 60:
             self.put(self.h-2, 1, "─" * max(0, self.content_width-2), "dim")
+        if self.tab == "节点" and self.measure_status:
+            self.put(self.h-2, 1, self.measure_status + " ", "cyan", end=self.content_width-1)
         hint = "Tab/Shift-Tab 切页 ↑↓/jk 移动 Enter 确认 r 刷新 ? 帮助 q 退出"
         if self.dialog == "搜索" or self.tab == "订阅":
             hint = "Enter 提交 Esc 取消 Backspace 删除"
@@ -899,11 +930,13 @@ class App:
         elif self.tab == "测试":
             hint = "↑↓ 选择 Enter 测单站 t/r 测全部 Tab 切页 ? 帮助 q 退出"
         elif self.tab == "日志":
-            hint = "↑↓ 浏览 PgUp/PgDn 翻页 g/G 首尾 r 刷新 Tab 切页 ? 帮助 q 退出"
+            hint = "←→/hl 横滚 ↑↓ 浏览 PgUp/PgDn 翻页 g/G 首尾 r 刷新 Tab 切页 ? 帮助 q 退出"
         if self.w < 68 and not self.dialog:
-            action = {"节点": "/ 搜索 t 测速", "日志": "r 刷新", "测试": "t 全测",
+            action = {"节点": "/ 搜索 t 测速", "测试": "t 全测",
                       "订阅": "Enter 编辑", "设置": "Enter 确认"}.get(self.tab, "Enter 执行")
             hint = f"Tab 切页 {action} ? 帮助 q 退出"
+            if self.tab == "日志":
+                hint = "←→/hl 横滚 r 刷新 Tab 切页 q 退出"
         x = 1
         for i, token in enumerate(hint.split()):
             x = self.put(self.h-1, x, token+" ", "dim" if i%2 else "cyan", 0 if i%2 else BOLD)
@@ -919,7 +952,7 @@ class App:
         elif not self.dialog:
             if time.monotonic() < self.notice_until:
                 self.toast(self.notice_text)
-            elif self.job or self.measurement:
+            elif self.job and self.job is not self.fastest_job and not self.measurement:
                 self.toast(self.message if message_level(self.message) == "cyan" else "处理中…")
         try:
             if self.cursor:
@@ -1001,7 +1034,7 @@ class App:
                 self.auto_select = key == "f"
                 self.measurement = self.measure_pool.submit(
                     measure, [n["name"] for n in self.rows], self.events, self.cancel)
-                self.message = f"测速 0/{len(self.rows)}"
+                self.measure_status = f"测速中 0/{len(self.rows)}"
 
     def form_key(self, raw, key):
         i = self.index
@@ -1084,6 +1117,8 @@ class App:
             self.delays.clear()
             if self.tab == "日志":
                 self.read_log()
+        elif self.tab == "日志" and key in ("left", "right", "h", "l"):
+            self.scroll_log(8 if key in ("right", "l") else -8)
         elif key in ("up", "down", "next", "prev"):
             self.index += {"up": -1, "down": 1, "next": self.height, "prev": -self.height}[key]
         elif key in ("g", "G") and self.tab != "订阅":
@@ -1105,7 +1140,23 @@ class App:
             if not self.busy():
                 self.action(key)
 
+    @property
+    def logs(self):
+        return self._logs
+
+    @logs.setter
+    def logs(self, lines):
+        self._logs = lines
+        self.log_width = max(map(cells, lines), default=0)
+        self.scroll_log(0)
+
+    def scroll_log(self, delta):
+        # Text starts at x=3 and ends before the scrollbar at w-2.
+        available = max(0, self.content_width - 5)
+        self.log_offset = max(0, min(self.log_offset + delta, self.log_width - available))
+
     def read_log(self):
+        self.log_offset = 0
         self.logs = panel.tail_log().splitlines()
         self.index = len(self.logs) - 1
 

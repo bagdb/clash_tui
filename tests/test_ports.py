@@ -214,12 +214,13 @@ class PortTest(unittest.TestCase):
             border = app.styles["cyan" if enabled else "dim", False]
             screen.addstr.assert_any_call(10, 4, " 系统代理 ", border | tui.BOLD)
             screen.addstr.assert_any_call(11, 2, "│", border)
-            badge = curses.COLOR_GREEN | tui.BOLD if enabled else tui.DIM
+            focus = tui.BOLD | tui.REV if enabled else 0
+            badge = focus if enabled else tui.DIM
             screen.addstr.assert_any_call(11, 4, " 开 " if enabled else " 关 ", badge | tui.REV)
-            screen.addstr.assert_any_call(11, 8, " · 8123 · ", 0)
-            screen.addstr.assert_any_call(11, 18, " t " if enabled else " Enter ", curses.COLOR_CYAN | tui.BOLD | tui.REV)
+            screen.addstr.assert_any_call(11, 8, " · 8123 · ", focus)
+            screen.addstr.assert_any_call(11, 18, " t " if enabled else " Enter ", focus or curses.COLOR_CYAN | tui.BOLD | tui.REV)
             if enabled:
-                screen.addstr.assert_any_call(11, 21, " 打开代理终端", 0)
+                screen.addstr.assert_any_call(11, 21, " 打开代理终端", focus)
             else:
                 screen.addstr.assert_any_call(11, 25, " 开启后新标签页自动走代理", 0)
 
