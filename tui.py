@@ -655,10 +655,12 @@ class App:
             title, color = "操作失败", "red"
             body, hint = self.failure, "按任意键关闭"
         elif self.pending_switch:
-            mode, _, owner = self.pending_switch
+            mode, _, owner, *target = self.pending_switch
             title, color = "确认切换内核模式", "cyan"
             if mode == "tun":
                 body = f"将停止 {owner} 的普通代理，并以 root 启动 TUN。"
+            elif target:
+                body = f"将停止 root 的 TUN，并以项目目录主人 {target[0].pw_name} 启动普通代理。"
             else:
                 body = "将通过 sudo 停止 root 的 TUN，并以当前用户启动普通代理。"
             hint = "y 确认切换 / 其他键取消"
@@ -773,9 +775,16 @@ class App:
                     current = status.get("mode")
                     if status.get("running") and (
                         (mode == "tun" and root and current == "normal" and owner and owner != "root")
-                        or (mode == "normal" and root is False and current == "tun" and owner == "root")
+                        or (mode == "normal" and current == "tun" and owner == "root")
                     ):
-                        self.pending_switch = (mode, status["pid"], owner)
+                        switch = (mode, status["pid"], owner)
+                        if mode == "normal" and root:
+                            try:
+                                switch += (panel.project_owner(),)
+                            except (KeyError, OSError) as error:
+                                self.notify(f"读取项目目录主人失败，旧内核尚未停止：{error}")
+                                return
+                        self.pending_switch = switch
                         self.dialog = "确认"
                         self.popup_start = time.monotonic()
                     else:

@@ -226,6 +226,32 @@ class PopupTest(unittest.TestCase):
             app.popup()
             self.assertEqual(box.call_args.kwargs["color"], "red")
 
+    @patch("panel.project_owner")
+    def test_root_switch_normal(self, lookup):
+        app = self.app
+        lookup.return_value.pw_name = "agdb"
+        app.status = dict(running=True, pid=123, owner="root", mode="tun", is_root=True)
+        app.index = 0
+        for key in ("Y", "q", "\n", curses.KEY_DOWN):
+            app.handle("\n")
+            app.handle(key)
+            self.assertIsNone(app.pending_switch)
+            app.pool.submit.assert_not_called()
+        app.handle("\n")
+        app.h, app.w = 24, 80
+        with patch.object(app, "box"), patch.object(app, "put") as put:
+            app.popup()
+            self.assertIn("停止 root 的 TUN，并以项目目录主人 agdb", put.call_args_list[0].args[2])
+        app.handle("y")
+        app.pool.submit.assert_called_once_with(tui.panel.switch_core, "normal", 123, "root",
+                                                lookup.return_value)
+        app.job.result.side_effect = RuntimeError("旧内核已停止，新内核启动失败：权限不足")
+        app.poll()
+        self.assertIn("旧内核已停止", app.failure)
+        with patch.object(app, "box") as box, patch.object(app, "put"):
+            app.popup()
+            self.assertEqual(box.call_args.kwargs["color"], "red")
+
     def test_switch_normal(self):
         app = self.app
         app.status = dict(running=True, pid=123, owner="root", mode="tun", is_root=False)

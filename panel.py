@@ -8,6 +8,7 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import threading
@@ -349,9 +350,38 @@ def stop_core(expected=None):
     raise RuntimeError(f"停止超时，进程 {pid} 仍存在")
 
 
-def switch_core(mode, pid, owner):
+def project_owner():
+    return pwd.getpwuid(os.stat(BASE_DIR).st_uid)
+
+
+def start_normal_as(account):
+    if account.pw_uid == 0:
+        return start_core("normal")
+    # 整个启动流程都降权，包括清理旧缓存、配置校验和 PID/日志写入。
+    env = dict(os.environ, CLASH_DIR=BASE_DIR, CLASH_MIXED_PORT=str(MIXED_PORT),
+               CLASH_CONTROLLER_PORT=str(CONTROLLER_PORT))
+    child = subprocess.run(
+        ["runuser", "-u", account.pw_name, "--", sys.executable, "-I",
+         os.path.abspath(__file__), "--start-normal", str(account.pw_uid)],
+        env=env, capture_output=True, text=True)
+    if child.returncode:
+        raise RuntimeError(child.stderr.strip() or f"runuser 退出码 {child.returncode}")
+    result = json.loads(child.stdout)
+    if result.get("owner") != account.pw_name:
+        raise RuntimeError("运行中的内核用户与目录主人不一致")
+    return result
+
+
+def switch_core(mode, pid, owner, target=None):
     previous = "normal" if mode == "tun" else "tun"
     try:
+        if mode == "normal" and os.geteuid() == 0:
+            account = project_owner()
+            if target is not None and target != account:
+                raise RuntimeError("项目目录主人已变化，请重新确认")
+            target = account
+        else:
+            target = None
         stop_core(expected=(pid, owner, previous))
     except Exception as error:
         alive = pid_alive(pid)
@@ -360,7 +390,7 @@ def switch_core(mode, pid, owner):
             raise SudoPasswordRequired(f"{state}：{error}") from error
         raise RuntimeError(f"{state}，停止操作失败：{error}") from error
     try:
-        result = start_core(mode)
+        result = start_normal_as(target) if target else start_core(mode)
         if result.get("mode", mode) != mode:
             raise RuntimeError("已有其他模式的内核在运行")
         return result
@@ -1006,3 +1036,12 @@ def clean_runtime():
             removed.append(name)
     return {"ok": True, "message": "已清理运行文件（内核与 Geo 预置组件保留）",
             "removed": removed}
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--start-normal"]:
+    if os.geteuid() == 0 or os.geteuid() != int(sys.argv[2]):
+        sys.exit("启动用户与确认的目录主人不一致")
+    try:
+        print(json.dumps(start_core("normal")))
+    except Exception as error:
+        sys.exit(str(error))
