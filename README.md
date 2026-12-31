@@ -12,7 +12,13 @@ clash-tui
 
 ## Bash 集成
 
-`./setup.sh` 会把 `clash-tui` 函数写入当前用户的 `~/.bashrc`。首次执行一次 `source ~/.bashrc` 或新开 Bash 终端，之后在任意目录运行 `clash-tui` 即可。已有安装或移动项目后，可在项目根目录运行 `./setup.sh --shell-only` 更新绝对路径，再重新加载一次。重复安装只更新 `clash_tui shell integration` 托管段。
+`./setup.sh` 会把 `clash-tui` 函数写入当前用户的 `~/.bashrc`。首次执行一次 `source ~/.bashrc` 或新开 Bash 终端，之后在任意目录运行 `clash-tui` 即可。已有安装或移动项目后，在项目根目录执行一条命令即可更新绝对路径并立即在当前 Bash 启用函数，无需重新加载整个 `~/.bashrc`。
+
+```bash
+source ./setup.sh --shell-only
+```
+
+直接执行 `./setup.sh --shell-only` 只更新文件。重复安装只更新 `clash_tui shell integration` 托管段。
 
 函数将所有参数原样传给 `tui.sh`。每次退出 TUI 时，函数会清除当前 Bash 的八个代理变量，再加载整个 `~/.bashrc`。若该文件另有代理设置，也会重新执行。TUI 失败时优先返回其退出码，成功时返回加载 `~/.bashrc` 的状态码。
 
@@ -25,11 +31,11 @@ unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 source ~/.bashrc
 ```
 
-TUI 开启系统代理时会尝试自动新建 tmux 窗口。无论开关状态如何，在该行按 `t` 都可打开代理终端（优先新建 tmux 窗口，否则挂起 TUI 启动 Bash，输入 `exit` 返回）。网页面板也可切换。开关作用于运行面板的用户，root 运行时修改 root 的家目录。普通用户无需 root，也无需开启 TUN。
+TUI 开启系统代理时会尝试自动新建 tmux 窗口。无论开关状态如何，在该行按 `t` 都可打开代理终端（优先新建 tmux 窗口，否则挂起 TUI 启动 Bash，输入 `exit` 返回）。开关作用于运行面板的用户，root 运行时修改 root 的家目录。普通用户无需 root，也无需开启 TUN。
 
 开关在 `~/.bashrc` 中管理大小写两套 `http_proxy`、`https_proxy`、`all_proxy` 和 `no_proxy`，指向本机混合端口，绕过 localhost 和 127.0.0.1。开启、关闭或保存新端口后，**新开读取该文件的 Bash 终端生效**，已有进程保留原环境。curl、Git、pip、Codex 等工具是否走代理取决于其环境变量支持和自身配置。内核停止时，代理请求可能失败。与通过虚拟网卡接管流量的 TUN 不同，此开关无法接管忽略代理变量的程序。
 
-同时写入或删除 `~/.config/apt/apt.conf.d/99clash-tui-proxy.conf`。APT 默认不会自动加载这个用户目录，可用 `apt -c ~/.config/apt/apt.conf.d/99clash-tui-proxy.conf …` 显式指定。API 使用 `GET /api/system-proxy` 查询，向同一路径 POST `{"enabled":true}` 或 `{"enabled":false}` 切换。
+同时写入或删除 `~/.config/apt/apt.conf.d/99clash-tui-proxy.conf`。APT 默认不会自动加载这个用户目录，可用 `apt -c ~/.config/apt/apt.conf.d/99clash-tui-proxy.conf …` 显式指定。
 
 ## 端口配置
 
@@ -37,7 +43,7 @@ TUI 开启系统代理时会尝试自动新建 tmux 窗口。无论开关状态�
 
 保存会写入项目目录的 `ports.json`（权限 600），同步已有的 `config.yaml` 和 `config-tun.yaml`。内核运行时会按原模式自动重启，失败时尝试恢复原配置和内核。未运行时下次启动生效。其他已打开的面板需重新启动才能读取设置。
 
-每个端口依次优先使用环境变量（`CLASH_MIXED_PORT`、`CLASH_CONTROLLER_PORT`）、`ports.json`、默认值（7890、9090）。环境变量覆盖时仍可保存新值。要启用被覆盖的值，请先停止内核，去掉对应变量，重新打开面板并启动内核。使用 systemd 时，运行 `./setup.sh --systemd` 更新服务中的端口并重启 `clash-panel.service`。网页面板自身的监听端口由 `PANEL_PORT` 单独控制。
+每个端口依次优先使用环境变量（`CLASH_MIXED_PORT`、`CLASH_CONTROLLER_PORT`）、`ports.json`、默认值（7890、9090）。环境变量覆盖时仍可保存新值。要启用被覆盖的值，请先停止内核，去掉对应变量，重新打开面板并启动内核。
 
 ## 快捷键
 
@@ -67,20 +73,6 @@ TUI 开启系统代理时会尝试自动新建 tmux 窗口。无论开关状态�
 生成普通和 TUN 配置时，面板会自动覆盖订阅中的 DNS 设置，写入防泄露 DNS 配置（DoH），更新订阅后仍然生效。节点服务器域名使用国内阿里 DoH 引导解析，直连域名也使用阿里 DoH，代理业务域名则通过国外 DoH 解析。
 
 更新订阅链接时留空可复用保存的地址，运行中的内核会自动重启。离线文件支持 Clash YAML、Base64 订阅和节点链接，导入后如内核已运行，请在状态页手动重启。清理后重新运行 `./setup.sh` 可恢复默认配置。
-
-## 可选的网页面板
-
-运行 `./start-panel.sh`（TUN 使用 `sudo ./start-panel.sh`），打开安装时输出的完整地址 `http://127.0.0.1:9097/?token=...`。请妥善保管地址和 `panel.token`。Ctrl+C 停止网页面板，内核继续运行。
-
-## 远程访问与开机自启
-
-面板默认监听 `127.0.0.1:9097`。部署在远程服务器时，在本地建立 SSH 隧道，然后用本地浏览器打开安装时输出的地址。请勿将面板直接暴露到公网。
-
-```bash
-ssh -L 9097:127.0.0.1:9097 <服务器>
-```
-
-使用 systemd 的服务器可运行 `sudo ./setup.sh --systemd` 安装并立即启动开机自启服务。服务以 root 身份运行，可直接在面板中启动 TUN，无需再手动启动面板。
 
 ## 离线组件
 

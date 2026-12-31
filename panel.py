@@ -1,30 +1,13 @@
-#!/usr/bin/env python3
-"""Clash/Mihomo 本地面板：纯 Python 标准库实现，零第三方依赖、零联网下载。
-
-面板负责：启停/重启内核、普通/TUN 模式、订阅更新（链接或粘贴内容）、
-节点分组/测速/切换、运行模式、日志查看。所有组件都应预先放在项目目录里
-（内核压缩包 + vendor/ 下的 Geo 数据），面板本身不从任何站点下载程序或数据，
-唯一联网动作是用户主动填写订阅链接时拉取订阅内容。
-
-环境变量：
-  CLASH_DIR    项目目录（默认：本文件所在目录）
-  PANEL_HOST   监听地址（默认 127.0.0.1；改 0.0.0.0 前务必设置令牌）
-  PANEL_PORT   监听端口（默认 9097）
-  PANEL_TOKEN  访问令牌（默认读 CLASH_DIR/panel.token，setup.sh 会生成）
-"""
+"""Clash/Mihomo 终端界面的内核管理、订阅、节点和代理设置。"""
 import base64
 import concurrent.futures
-import hashlib
-import hmac
 import json
 import os
 import pwd
 import re
-import secrets
 import signal
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 import threading
@@ -32,7 +15,6 @@ from pathlib import Path
 import urllib.error
 import urllib.parse
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE_DIR = os.path.abspath(os.environ.get("CLASH_DIR") or os.path.dirname(os.path.abspath(__file__)))
 CORE_BIN = os.path.join(BASE_DIR, "clash")
@@ -41,9 +23,6 @@ TUN_CONFIG = os.path.join(BASE_DIR, "config-tun.yaml")
 PID_FILE = os.path.join(BASE_DIR, "clash.pid")
 LOG_FILE = os.path.join(BASE_DIR, "clash.log")
 SUB_FILE = os.path.join(BASE_DIR, "subscription.url")
-TOKEN_FILE = os.path.join(BASE_DIR, "panel.token")
-
-
 PORTS_FILE = os.path.join(BASE_DIR, "ports.json")
 PORT_ENV = ("CLASH_MIXED_PORT", "CLASH_CONTROLLER_PORT")
 
@@ -93,17 +72,6 @@ def use_ports(mixed, controller):
 
 use_ports(*load_ports())
 TEST_URL = "http://www.gstatic.com/generate_204"
-
-
-def panel_token():
-    token = os.environ.get("PANEL_TOKEN", "").strip()
-    if token:
-        return token
-    try:
-        with open(TOKEN_FILE, encoding="utf-8") as f:
-            return f.read().strip()
-    except OSError:
-        return ""
 
 
 # ---------------------------------------------------------------- 进程管理
@@ -1004,262 +972,10 @@ def clean_runtime():
     removed = []
     for name in ("config.yaml", "config-tun.yaml", "subscription.url",
                  "clash.pid", "clash.log", "cache.db", "cache.db-shm",
-                 "cache.db-wal"):
+                 "cache.db-wal", "panel.token"):
         p = os.path.join(BASE_DIR, name)
         if os.path.isfile(p):
             os.remove(p)
             removed.append(name)
     return {"ok": True, "message": "已清理运行文件（内核与 Geo 预置组件保留）",
             "removed": removed}
-
-
-# ---------------------------------------------------------------- HTTP 层
-class Handler(BaseHTTPRequestHandler):
-    server_version = "ClashPanel/1.0"
-
-    def log_message(self, fmt, *args):  # 静默访问日志，避免刷屏
-        pass
-
-    def _send(self, code, body, content_type="application/json; charset=utf-8"):
-        data = body if isinstance(body, bytes) else body.encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-    def _json(self, code, obj):
-        self._send(code, json.dumps(obj, ensure_ascii=False))
-
-    def _authorized(self):
-        token = panel_token()
-        if not token:
-            return True
-        given = (self.headers.get("X-Panel-Token", "")
-                 or urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("token", [""])[0])
-        return hmac.compare_digest(given, token)
-
-    def _body(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0:
-            return {}
-        return json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-
-    def do_GET(self):
-        path = urllib.parse.urlsplit(self.path).path
-        if path == "/":
-            return self._send(200, INDEX_HTML, "text/html; charset=utf-8")
-        if not self._authorized():
-            return self._json(401, {"ok": False, "error": "令牌不正确（URL 后加 ?token=面板令牌）"})
-        try:
-            if path == "/api/system-proxy":
-                return self._json(200, system_proxy_status())
-            if path == "/api/status":
-                status = core_status()
-                if status["running"]:
-                    try:
-                        status["version"] = controller_api("GET", "/version", timeout=3).get("version")
-                        status["run_mode"] = controller_api("GET", "/configs", timeout=3).get("mode")
-                    except Exception:
-                        pass
-                return self._json(200, status)
-            if path == "/api/nodes":
-                return self._json(200, list_nodes())
-            if path == "/api/logs":
-                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                return self._json(200, {"logs": tail_log(int(qs.get("lines", ["200"])[0]))})
-            return self._json(404, {"ok": False, "error": "not found"})
-        except Exception as e:
-            return self._json(500, {"ok": False, "error": str(e)})
-
-    def do_POST(self):
-        path = urllib.parse.urlsplit(self.path).path
-        if not self._authorized():
-            return self._json(401, {"ok": False, "error": "令牌不正确"})
-        try:
-            body = self._body()
-            if path == "/api/system-proxy":
-                return self._json(200, set_system_proxy(body.get("enabled")))
-            if path == "/api/start":
-                return self._json(200, start_core(body.get("mode", "normal")))
-            if path == "/api/stop":
-                return self._json(200, stop_core())
-            if path == "/api/restart":
-                return self._json(200, restart_core(body.get("mode")))
-            if path == "/api/subscription":
-                url = (body.get("url") or "").strip()
-                return self._json(200, update_subscription(url))
-            if path == "/api/subscription/paste":
-                result = apply_subscription(body.get("content") or "")
-                return self._json(200, result)
-            if path == "/api/nodes/select":
-                group, name = body.get("group"), body.get("name")
-                return self._json(200, select_node(group, name))
-            if path == "/api/nodes/test":
-                names = body.get("names") or []
-                if not names:
-                    raise ValueError("没有要测速的节点")
-                return self._json(200, test_delays(names, int(body.get("timeout") or 5000)))
-            if path == "/api/mode":
-                mode = body.get("mode")
-                return self._json(200, set_mode(mode))
-            if path == "/api/clean":
-                return self._json(200, clean_runtime())
-            return self._json(404, {"ok": False, "error": "not found"})
-        except Exception as e:
-            return self._json(500, {"ok": False, "error": str(e)})
-
-
-INDEX_HTML = r"""<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Clash 面板</title>
-<style>
-body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:#0f1420;color:#e6ebf5}
-.wrap{max-width:980px;margin:0 auto;padding:20px 16px 60px}
-h1{font-size:22px;margin:8px 0 16px}
-.card{background:#182034;border:1px solid #263252;border-radius:12px;padding:16px;margin-bottom:14px}
-.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-button{background:#2b6cb0;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font-size:14px}
-button.secondary{background:#33415e}button.danger{background:#9b2c2c}button:disabled{opacity:.5;cursor:wait}
-input,textarea,select{background:#0f1729;color:#e6ebf5;border:1px solid #33415e;border-radius:8px;padding:8px;font-size:14px}
-input[type=text]{flex:1;min-width:260px}textarea{width:100%;min-height:70px;box-sizing:border-box}
-.badge{display:inline-block;padding:2px 10px;border-radius:99px;font-size:12px;background:#33415e}
-.on{background:#276749}.off{background:#9b2c2c}
-.node{display:flex;justify-content:space-between;gap:8px;padding:8px 10px;border:1px solid #263252;border-radius:8px;margin:6px 0;cursor:pointer}
-.node:hover{border-color:#2b6cb0}.node.current{border-color:#48bb78;background:#16281e}
-.delay{color:#9ae6b4;font-variant-numeric:tabular-nums}.muted{color:#93a4c3;font-size:13px}
-pre{background:#0a0f1c;border-radius:8px;padding:12px;max-height:320px;overflow:auto;font-size:12px;white-space:pre-wrap}
-#msg{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1a365d;color:#fff;
-padding:10px 18px;border-radius:10px;display:none;max-width:90vw;box-shadow:0 4px 24px rgba(0,0,0,.5)}
-</style></head><body><div class="wrap">
-<h1>Clash / Mihomo 面板</h1>
-
-<div class="card"><div class="row" id="status">加载中…</div>
-<div class="row" style="margin-top:12px">
-<button onclick="act('/api/start',{mode:'normal'})">▶ 启动普通代理</button>
-<button onclick="act('/api/start',{mode:'tun'})">▶ 启动 TUN（需 root）</button>
-<button class="secondary" onclick="act('/api/restart',{})">↻ 重启</button>
-<button class="danger" onclick="act('/api/stop',{})">■ 停止</button>
-<span class="muted">运行模式：</span>
-<select id="runmode" onchange="act('/api/mode',{mode:this.value})">
-<option value="rule">规则</option><option value="global">全局</option><option value="direct">直连</option></select>
-</div><p class="muted">本机代理地址 http://127.0.0.1:__MIXED_PORT__（HTTP/SOCKS 混合端口）</p>
-<button id="systemproxy" disabled>系统代理</button> <span class="muted">新开终端生效</span></div>
-
-<div class="card"><b>订阅</b>
-<div class="row" style="margin-top:10px">
-<input type="text" id="suburl" placeholder="粘贴订阅链接（留空则用已保存的链接更新）">
-<button onclick="updateSub()">更新订阅</button></div>
-<details style="margin-top:10px"><summary class="muted">完全离线导入：粘贴订阅内容 / 配置 YAML / 节点链接</summary>
-<textarea id="paste" placeholder="粘贴 Clash YAML、base64 订阅或 vless:// 等节点链接（每行一个）"></textarea>
-<button class="secondary" onclick="pasteSub()">导入粘贴内容</button></details></div>
-
-<div class="card"><div class="row"><b>节点</b>
-<select id="group" onchange="renderNodes()"></select>
-<select id="country" onchange="renderNodes()"><option value="">全部地区</option></select>
-<input type="text" id="search" placeholder="搜索节点" oninput="renderNodes()" style="flex:1;min-width:140px">
-<button class="secondary" onclick="loadNodes()">刷新</button>
-<button onclick="testNodes(false)">测速当前列表</button>
-<button onclick="testNodes(true)">测速并选最快</button></div>
-<div id="nodes" style="margin-top:10px"><p class="muted">内核启动后这里显示节点。</p></div></div>
-
-<div class="card"><div class="row"><b>日志</b>
-<button class="secondary" onclick="loadLogs()">刷新日志</button>
-<button class="danger" onclick="if(confirm('停止内核并删除配置/订阅/日志？内核与 Geo 预置组件会保留。'))act('/api/clean',{})">清理运行文件</button>
-</div><pre id="logs">（暂无）</pre></div>
-</div><div id="msg"></div>
-<script>
-const token=new URLSearchParams(location.search).get('token')||localStorage.getItem('panel_token')||'';
-if(token)localStorage.setItem('panel_token',token);
-let groups=[],delays={};
-function msg(t){const m=document.getElementById('msg');m.textContent=t;m.style.display='block';
-clearTimeout(m._t);m._t=setTimeout(()=>m.style.display='none',4200);}
-async function api(path,body){const r=await fetch(path,{method:body?'POST':'GET',
-headers:{'Content-Type':'application/json','X-Panel-Token':token},
-body:body?JSON.stringify(body):undefined});const d=await r.json().catch(()=>({}));
-if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d;}
-async function act(path,body){try{const d=await api(path,body);msg(d.message||'完成');}
-catch(e){msg('失败：'+e.message);}refresh();}
-async function updateSub(){msg('正在拉取订阅…');
-try{const d=await api('/api/subscription',{url:document.getElementById('suburl').value.trim()});
-msg(d.message);}catch(e){msg('失败：'+e.message);}refresh();}
-async function pasteSub(){try{const d=await api('/api/subscription/paste',
-{content:document.getElementById('paste').value});msg(d.message+'，请启动/重启内核生效');}
-catch(e){msg('失败：'+e.message);}refresh();}
-async function refreshProxy(){
-const button=document.getElementById('systemproxy');
-try{const p=await api('/api/system-proxy');
-button.textContent='系统代理 '+(p.enabled?'开 · '+p.port:'关')+'（'+(p.root?'root ':'')+p.home+'）';
-button.disabled=false;
-button.onclick=()=>act('/api/system-proxy',{enabled:!p.enabled});
-}catch(e){button.disabled=true;button.textContent='系统代理读取失败';}}
-async function refresh(){refreshProxy();try{const s=await api('/api/status');
-document.getElementById('status').innerHTML=
-`<span class="badge ${s.running?'on':'off'}">${s.running?'运行中':s.abnormal?'异常：端口未监听':'未运行'}</span>`+
-(s.pid?`<span class="badge">${s.mode==='tun'?'TUN 模式':s.mode==='normal'?'普通模式':'未知模式'}（${(s.owner||'未知').replaceAll('&','&amp;').replaceAll('<','&lt;')}） · PID ${s.pid}</span>`:'')+
-`<span class="badge">内核 ${s.core_installed?'已安装':'未安装（运行 setup.sh）'}</span>`+
-`<span class="badge">配置 ${s.config_exists?'已有':'无'}</span>`+
-`<span class="badge">Geo ${s.geoip_ready&&s.geosite_ready?'已预置':'缺失'}</span>`+
-(s.version?`<span class="badge">${s.version}</span>`:'');
-if(s.run_mode)document.getElementById('runmode').value=s.run_mode;
-if(s.running)loadNodes();}catch(e){document.getElementById('status').textContent='状态获取失败：'+e.message;}}
-async function loadNodes(){try{const d=await api('/api/nodes');groups=d.groups;
-const sel=document.getElementById('group'),cur=sel.value;
-sel.innerHTML=groups.map(g=>`<option value="${g.name}">${g.name}（${g.nodes.length}）</option>`).join('');
-if(groups.some(g=>g.name===cur))sel.value=cur;renderNodes();}
-catch(e){document.getElementById('nodes').innerHTML='<p class="muted">节点获取失败：'+e.message+'</p>';}}
-function currentGroup(){return groups.find(g=>g.name===document.getElementById('group').value);}
-function visibleNodes(){const g=currentGroup();if(!g)return[];
-const c=document.getElementById('country').value,q=document.getElementById('search').value.trim().toLowerCase();
-return g.nodes.filter(n=>(!c||n.country===c)&&(!q||n.name.toLowerCase().includes(q)));}
-function renderNodes(){const g=currentGroup();if(!g)return;
-const csel=document.getElementById('country'),ccur=csel.value;
-const countries=[...new Set(g.nodes.map(n=>n.country))];
-csel.innerHTML='<option value="">全部地区</option>'+countries.map(c=>`<option>${c}</option>`).join('');
-if(countries.includes(ccur))csel.value=ccur;
-document.getElementById('nodes').innerHTML=
-`<p class="muted">策略组 ${g.name} · 当前：${g.now||'—'}（点击节点切换）</p>`+
-visibleNodes().map(n=>{const d=delays[n.name]!==undefined?delays[n.name]:n.delay;
-return `<div class="node ${n.name===g.now?'current':''}" onclick="selectNode('${g.name.replace(/'/g,"\\'")}','${n.name.replace(/'/g,"\\'")}')">
-<span>${n.name} <span class="muted">${n.country} · ${n.type}</span></span>
-<span class="delay">${d?d+' ms':''}</span></div>`;}).join('')||'<p class="muted">无匹配节点</p>';}
-async function selectNode(group,name){try{const d=await api('/api/nodes/select',{group,name});
-msg(d.message);}catch(e){msg('失败：'+e.message);}loadNodes();}
-async function testNodes(pickFastest){const nodes=visibleNodes();if(!nodes.length)return msg('当前列表没有节点');
-msg('测速中（'+nodes.length+' 个）…');
-try{const d=await api('/api/nodes/test',{names:nodes.map(n=>n.name)});
-d.results.forEach(r=>delays[r.name]=r.delay);renderNodes();
-const best=d.results.find(r=>r.delay);
-if(best&&pickFastest)await selectNode(document.getElementById('group').value,best.name);
-else msg(best?('最快：'+best.name+' '+best.delay+' ms'):'全部测速失败');}
-catch(e){msg('测速失败：'+e.message);}}
-async function loadLogs(){try{const d=await api('/api/logs?lines=200');
-document.getElementById('logs').textContent=d.logs||'（暂无日志）';}
-catch(e){msg('日志失败：'+e.message);}}
-refresh();loadLogs();setInterval(refresh,15000);
-</script></body></html>
-""".replace("__MIXED_PORT__", str(MIXED_PORT))
-
-
-def main():
-    host = os.environ.get("PANEL_HOST", "127.0.0.1")
-    port = int(os.environ.get("PANEL_PORT", "9097"))
-    if host not in ("127.0.0.1", "localhost", "::1") and not panel_token():
-        print("拒绝启动：监听非本机地址时必须先设置 PANEL_TOKEN 或运行 ./setup.sh 生成令牌",
-              file=sys.stderr)
-        return 2
-    server = ThreadingHTTPServer((host, port), Handler)
-    token = panel_token()
-    suffix = f"?token={token}" if token else ""
-    print(f"Clash 面板已启动: http://{host}:{port}/{suffix}")
-    print(f"项目目录: {BASE_DIR}（Ctrl+C 停止面板，不影响已启动的内核）")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

@@ -82,3 +82,29 @@ class ShellIntegrationTests(unittest.TestCase):
         self.rc.write_bytes(original)
         self.assertNotEqual(self.install(check=False).returncode, 0)
         self.assertEqual(self.rc.read_bytes(), original)
+
+    def test_source_shell_only(self):
+        shutil.copy(Path(__file__).resolve().parents[1] / "setup.sh", self.home)
+        self.rc.write_text("return 17\n")
+        result = subprocess.run(["bash", "-c", """
+            before=$SHELLOPTS
+            source ./setup.sh --shell-only || exit 1
+            [[ $before == "$SHELLOPTS" ]] || exit 2
+            declare -F clash-tui || exit 3
+            echo active
+        """], env=self.env, cwd=self.home, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.endswith("active\n"))
+        self.assertIn("clash-tui()", self.rc.read_text())
+
+    def test_source_failure_returns(self):
+        shutil.copy(Path(__file__).resolve().parents[1] / "setup.sh", self.home)
+        self.rc.write_text("# >>> clash_tui shell integration >>>\n")
+        result = self.bash("""
+            before=$SHELLOPTS
+            source ./setup.sh --shell-only
+            [[ $? != 0 && $before == "$SHELLOPTS" ]] || exit 2
+            echo survived
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "survived\n")

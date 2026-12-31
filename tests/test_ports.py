@@ -340,18 +340,10 @@ class PortTest(unittest.TestCase):
                 panel.set_system_proxy(enabled)
             self.assertEqual(bash.read_bytes(), original)
 
-    def test_proxy_api(self):
-        handler = panel.Handler.__new__(panel.Handler)
-        handler.path = "/api/system-proxy"
-        handler._authorized = lambda: True
-        handler._json = lambda code, body: (code, body)
-        for enabled in (True, False):
-            handler._body = lambda: {"enabled": enabled}
-            code, result = handler.do_POST()
-            self.assertEqual(code, 200)
-            self.assertTrue(result["ok"])
-            code, status = handler.do_GET()
-            self.assertEqual(code, 200)
-            self.assertEqual(status["home"], str(self.base))
-            self.assertEqual(status["root"], os.geteuid() == 0)
-            self.assertEqual(status["enabled"], enabled)
+    def test_clean_legacy_token(self):
+        token = self.base / "panel.token"
+        token.write_text("legacy")
+        with patch("panel.stop_core"), patch("panel.BASE_DIR", str(self.base)):
+            result = panel.clean_runtime()
+        self.assertIn(token.name, result["removed"])
+        self.assertFalse(token.exists())
