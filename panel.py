@@ -124,8 +124,47 @@ def pid_alive(pid):
         return True
     except ProcessLookupError:
         return False
-    except OSError:
+    except (OSError, OverflowError):
         return False
+
+
+def matches_core(argv):
+    if not argv[0] or "-t" in argv or os.path.basename(argv[0]) == "sudo":
+        return False
+    if argv[0] == CORE_BIN:
+        return True
+    options = list(zip(argv[1:], argv[2:]))
+    configs = (CONFIG, TUN_CONFIG, "config.yaml", "config-tun.yaml")
+    return ("-d", BASE_DIR) in options and any(("-f", path) in options for path in configs)
+
+
+def effective_pid():
+    pid = read_pid()
+    if pid_alive(pid):
+        return pid
+
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    own_pid = os.getpid()
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == own_pid:
+            continue
+        try:
+            data = Path("/proc", entry, "cmdline").read_bytes()
+        except OSError:
+            continue
+        argv = os.fsdecode(data).rstrip("\0").split("\0")
+        pid = int(entry)
+        if matches_core(argv) and pid_alive(pid):
+            try:
+                with open_runtime(PID_FILE, "w") as stream:
+                    stream.write(str(pid))
+            except OSError:
+                pass
+            return pid
+    return None
 
 
 def pid_owner(pid):
@@ -156,8 +195,8 @@ def port_open(port):
 
 
 def core_status():
-    pid = read_pid()
-    alive = pid_alive(pid)
+    pid = effective_pid()
+    alive = pid is not None
     proxy = port_open(MIXED_PORT)
     controller = port_open(CONTROLLER_PORT)
     running = alive and proxy and controller
@@ -314,8 +353,8 @@ def remove_pid():
 
 
 def stop_core():
-    pid = read_pid()
-    if not pid_alive(pid):
+    pid = effective_pid()
+    if pid is None:
         remove_pid()
         return {"ok": True, "message": "内核未运行", **core_status()}
     for sig, attempts in ((signal.SIGTERM, 50), (signal.SIGKILL, 10)):
@@ -809,8 +848,8 @@ def set_ports(mixed, controller):
 
 def restart_core(mode=None):
     if not mode:
-        pid = read_pid()
-        mode = pid_mode(pid) if pid_alive(pid) else "normal"
+        pid = effective_pid()
+        mode = pid_mode(pid) if pid is not None else "normal"
     if mode == "tun" and os.geteuid() != 0:
         raise RuntimeError("重启 TUN 需要 root，请用 sudo ./tui.sh 重启，或先停止再启动普通代理")
     if mode not in ("normal", "tun"):

@@ -182,6 +182,8 @@ class CoreTest(unittest.TestCase):
         for path in (panel.CONFIG, panel.CORE_BIN):
             open(path, "w").close()
             os.chmod(path, 0o700)
+        mock("panel.os.getpid", return_value=42)
+        self.entries = mock("panel.os.listdir", return_value=[])
         self.ports = mock("panel.port_open", return_value=False)
         self.alive = mock("panel.pid_alive", side_effect=lambda pid: pid == 123)
         mock("panel.pid_mode", return_value="normal")
@@ -192,6 +194,79 @@ class CoreTest(unittest.TestCase):
         self.proc = self.spawn.return_value
         self.proc.pid = 123
         self.proc.poll.return_value = None
+
+    def simulate_core(self, *argv):
+        self.entries.return_value = ["self", "42", "123"]
+        cmdline = os.fsencode("\0".join(argv) + "\0")
+
+        def read_cmdline(path):
+            self.assertEqual(str(path), "/proc/123/cmdline")
+            return cmdline
+
+        reader = patch.object(Path, "read_bytes", autospec=True, side_effect=read_cmdline)
+        self.addCleanup(reader.stop)
+        reader.start()
+        self.ports.return_value = True
+
+    @patch("panel.pid_owner", return_value="agdb")
+    def test_discover_missing_pid(self, owner):
+        self.simulate_core(panel.CORE_BIN)
+        status = panel.core_status()
+        self.assertTrue(status["running"])
+        self.assertEqual(status["owner"], "agdb")
+        self.assertEqual(status["pid"], 123)
+        self.assertEqual(panel.read_pid(), 123)
+
+    @patch("panel.pid_owner", return_value="root")
+    def test_discover_stale_pid(self, owner):
+        Path(panel.PID_FILE).write_text("999")
+        self.simulate_core("clash", "-d", panel.BASE_DIR, "-f", panel.TUN_CONFIG)
+        self.assertTrue(panel.core_status()["running"])
+        self.assertEqual(panel.read_pid(), 123)
+
+    def test_foreign_listeners(self):
+        for argv in [("clash", "-d", "/other", "-f", "config.yaml"),
+                     ("clash", "-d", panel.BASE_DIR, "-f", "/other/config.yaml"),
+                     (panel.CORE_BIN, "-t")]:
+            with self.subTest(argv=argv), patch.object(Path, "read_bytes",
+                    return_value=os.fsencode("\0".join(argv))):
+                self.entries.return_value = ["123"]
+                self.ports.return_value = True
+                status = panel.core_status()
+                self.assertFalse(status["running"])
+                self.assertIsNone(status["pid"])
+                with self.assertRaisesRegex(RuntimeError, "占用"):
+                    panel.start_core()
+                self.assertFalse(Path(panel.PID_FILE).exists())
+
+    @patch("panel.pid_owner", return_value="root")
+    @patch("panel.open_runtime", side_effect=PermissionError)
+    def test_start_discovered_readonly_pid(self, write, owner):
+        self.simulate_core("clash", "-d", panel.BASE_DIR, "-f", "config.yaml")
+        result = panel.start_core()
+        self.assertTrue(result["running"])
+        self.assertIn("已在运行", result["message"])
+        self.spawn.assert_not_called()
+        write.assert_called_once_with(panel.PID_FILE, "w")
+
+    @patch("panel.os.geteuid", return_value=0)
+    @patch("panel.start_core")
+    @patch("panel.os.waitpid", side_effect=ChildProcessError)
+    @patch("panel.os.kill", side_effect=PermissionError)
+    def test_restart_discovered_tun(self, kill, wait, start, uid):
+        self.simulate_core(panel.CORE_BIN, "-f", panel.TUN_CONFIG)
+        panel.pid_mode.return_value = "tun"
+
+        def stopped(*args, **kwargs):
+            self.alive.side_effect = None
+            self.alive.return_value = False
+            self.entries.return_value = []
+            raise ChildProcessError
+
+        wait.side_effect = stopped
+        panel.restart_core()
+        self.assertEqual(self.check.call_args.args[0], ["sudo", "-n", "kill", "-TERM", "123"])
+        start.assert_called_once_with("tun")
 
     @patch("panel.os.waitpid", side_effect=ChildProcessError)
     @patch("panel.os.kill", side_effect=PermissionError)
