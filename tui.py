@@ -32,7 +32,8 @@ HELP = (
     ("[ ]  ← →", "节点 · 切换组、地区"),
     ("/", "节点 · 搜索，留空清除"),
     ("t / f", "测速 / 测后选最快，中途可 Enter 切换"),
-    ("输入或 Enter", "订阅 · 编辑当前框"),
+    ("↑↓ Enter r", "订阅 · 选择、切换、刷新"),
+    ("a e d l", "订阅 · 添加、改名、删除、本地导入"),
     ("Enter  t/r", "测试 · 单站 / 全部站点"),
     ("输入 Enter Esc", "设置 · 改端口、保存、恢复"),
     ("退格  Enter  Esc", "删除、提交、取消"),
@@ -318,7 +319,7 @@ def snapshot():
 
 
 def import_file(path):
-    return panel.apply_subscription(Path(path).expanduser().read_text(encoding="utf-8-sig"))
+    return panel.import_local(Path(path).expanduser().read_text(encoding="utf-8-sig"))
 
 
 def measure(names, events, cancel):
@@ -340,6 +341,30 @@ def select_fastest(group, best):
     return {"message": f"f 测速完成，{group} 已切换到最快节点 {best['name']}  {best['delay']} ms"}
 
 
+def relative_time(timestamp):
+    if not timestamp:
+        return "未更新"
+    age = time.time() - timestamp
+    for seconds, label in ((86400, "天"), (3600, "小时"), (60, "分钟")):
+        if age >= seconds:
+            return f"{int(age // seconds)}{label}前"
+    return "刚刚"
+
+
+def traffic_line(traffic):
+    used = traffic["upload"] + traffic["download"]
+    total = traffic["total"]
+    filled = min(12, used * 12 // total)
+    bar = "━" * filled + "─" * (12-filled)
+    def size(value):
+        return f"{value / 2**30:.2f}".rstrip("0").rstrip(".") + "GB"
+    line = f"{bar}  {size(used)}/{size(total)}"
+    expire = traffic.get("expire")
+    if expire and expire < 253402300800:
+        line += time.strftime("  %Y-%m-%d 到期", time.localtime(expire))
+    return line
+
+
 class App:
     def __init__(self, screen, pool, probes=None):
         self.measure_pool = ThreadPoolExecutor(max_workers=1)
@@ -357,6 +382,7 @@ class App:
         self.groups = []
         self.group = self.query = self.message = ""
         self.failure = self.refresh_error = ""
+        self.subscription_job = False
         self.submitted_field = None
         self.region = "全部"
         self.log_offset = 0
@@ -371,6 +397,8 @@ class App:
         self.due = 0
         self.styles = palette("NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb")
         self.fields = ["", ""]
+        self.subscriptions, self.active_id = [], None
+        self.reload_subscriptions()
         self.reset_ports()
 
     def reset_ports(self):
@@ -414,6 +442,7 @@ class App:
     def submit(self, func, *args):
         retryable = (panel.stop_core, panel.clean_runtime, panel.restart_core,
                      panel.switch_core, panel.sudo_tun)
+        self.subscription_job = func in (panel.manage_subscription, panel.update_subscription, import_file, panel.clean_runtime)
         self.retry = (func, args) if func in retryable else None
         self.job = self.pool.submit(func, *args)
         if not self.measurement:
@@ -539,6 +568,11 @@ class App:
                         self.measure_status = result["message"]
                     elif not self.measurement or not result.get("ok"):
                         self.notify(result["message"])
+                if self.subscription_job:
+                    self.reload_subscriptions()
+                    self.delays.clear()
+                    if self.tab == "订阅":
+                        self.index = min(self.index, max(0, len(self.subscriptions)-1))
                 if self.submitted_field and message_level(result["message"]) != "red":
                     i, value = self.submitted_field
                     if self.fields[i] == value:
@@ -576,7 +610,7 @@ class App:
             self.refresh = self.pool.submit(snapshot)
 
     def items(self):
-        return {"状态": ACTIONS, "订阅": SUBS, "设置": PORTS + ("系统代理",), "节点": self.rows, "测试": SITES, "日志": self.logs}[self.tab]
+        return {"状态": ACTIONS, "订阅": self.subscriptions + list(SUBS), "设置": PORTS + ("系统代理",), "节点": self.rows, "测试": SITES, "日志": self.logs}[self.tab]
 
     def put(self, y, x, line, color="normal", attr=0, end=None, selected=False):
         limit = min(self.w - 1, end if end is not None else self.w)
@@ -740,17 +774,76 @@ class App:
             self.put(row, divider, "│ " + desc, "normal" if selected else "dim",
                      end=w-1, selected=selected)
 
+    def reload_subscriptions(self):
+        try:
+            state = panel.load_subscriptions()
+            self.subscriptions = state["subscriptions"]
+            self.active_id = state["active_id"]
+            self.status["subscription_saved"] = bool(self.subscriptions)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            self.notify(f"读取订阅失败：{error}")
+
+    def subscription_form(self):
+        w = self.content_width
+        n = len(self.subscriptions)
+        available = self.frame_height - 2
+        self.box(self.start, 0, self.frame_height, w, f"订阅管理 · {n} 条", True)
+        y = self.start + 1
+        if available < 3 or w < 12:
+            self.put(y, 1, "请放大窗口", "dim", end=w-1)
+            return
+        # 小窗口优先展示当前卡片或正在编辑的输入框。
+        fields = [0, 1] if available >= (10 if n else 6) else []
+        if not fields and self.index >= n:
+            fields = [self.index-n]
+        budget = available - 3 * len(fields)
+        if n and budget >= 3:
+            selected = min(self.index, n-1)
+            start = max(0, selected - max(0, budget//4 - 1))
+            for i in range(start, n):
+                item = self.subscriptions[i]
+                focus = self.index == i
+                active = item["id"] == self.active_id
+                traffic = item.get("traffic")
+                show_bar = bool(traffic) and budget >= 4
+                # 为选中项及之前的每张卡片预留一行链接和可选流量条。
+                reserved = max(0, selected-i) * 4
+                limit = max(1, budget - 2 - int(show_bar) - reserved)
+                links = wrap_cells(item["url"], w-9)[:limit]
+                height = 2 + len(links) + int(show_bar)
+                mark = "● 激活中 " if active else ""
+                domain = panel.subscription_domain(item["url"])
+                label = item["name"] + (" · " + domain if domain != item["name"] else "")
+                title = f"{mark}{i+1}/{n}  {relative_time(item.get('updated'))}  {label}"
+                self.box(y, 2, height, w-4, title, color="green" if active else "cyan" if focus else "dim")
+                if focus:
+                    self.put(y+1, 1, "▶", "cyan", selected=True)
+                for j, line in enumerate(links):
+                    self.put(y+1+j, 4, line, end=w-4, selected=focus)
+                if show_bar:
+                    self.put(y+height-2, 4, traffic_line(traffic), "green" if active else "cyan", end=w-4)
+                y += height
+                budget -= height
+                if budget < 3:
+                    break
+        for i in fields:
+            focus = self.index == n+i
+            if focus:
+                self.put(y+1, 1, "▶", "cyan", BOLD, selected=True)
+            label = ("[a] 添加订阅 · Enter 设置名称", "[l] 本地文件路径 · Enter 导入")[i]
+            self.field(y, 2, w-4, label, self.fields[i], focus)
+            y += 3
+        if y < self.h-3:
+            self.put(y, 3, "本地导入后，运行中的内核需手动重启", "dim", end=w-1)
+
     def form(self):
-        if self.tab == "设置":
-            fields = self.ports
-            overrides = "、".join(name for name in panel.PORT_ENV if name in os.environ)
-            title = "环境变量覆盖：" + overrides if overrides else "端口设置"
-            note = ("保存后需去掉对应环境变量并重新启动才生效" if overrides
-                    else "端口范围 1–65535，保存后自动重启运行中的内核")
-        else:
-            fields = self.fields
-            title = "订阅导入 · 留空复用" if self.status.get("subscription_saved") else "订阅导入 · 尚未保存链接"
-            note = "本地导入后，运行中的内核需手动重启"
+        if self.tab == "订阅":
+            return self.subscription_form()
+        fields = self.ports
+        overrides = "、".join(name for name in panel.PORT_ENV if name in os.environ)
+        title = "环境变量覆盖：" + overrides if overrides else "端口设置"
+        note = ("保存后需去掉对应环境变量并重新启动才生效" if overrides
+                else "端口范围 1–65535，保存后自动重启运行中的内核")
         available = self.frame_height - 2
         if available < 3 or self.w < 11:
             if self.start < self.h-2:
@@ -758,18 +851,6 @@ class App:
             return
         w = self.content_width
         compact = available < 3 * len(self.items())
-        rows = 3 if compact else 3 * len(self.items())
-        space = available - rows
-        lines = []
-        if space and self.tab == "订阅" and self.status.get("subscription_saved"):
-            try:
-                saved = Path(panel.SUB_FILE).read_text(encoding="utf-8").strip()
-            except (OSError, UnicodeError):
-                saved = "读取失败"
-            if space >= 4:
-                lines = wrap_cells(saved, w-8)[:space-3]
-            else:
-                note = saved
         self.box(self.start, 0, self.frame_height, w, title, True)
         y = self.start+1
         for i, label in enumerate(self.items()):
@@ -778,19 +859,14 @@ class App:
                 continue
             if focus:
                 self.put(y+1, 1, "▶", "cyan", BOLD, selected=True)
-            if self.tab == "设置" and i == len(PORTS):
+            if i == len(PORTS):
                 self.proxy_field(y, label, focus)
             else:
                 self.field(y, 2, w-4, label, fields[i], focus)
             y += 3
         if y < self.h-3:
-            if self.tab == "设置" and self.w < 52 and not overrides:
+            if self.w < 52 and not overrides:
                 note = "端口 1–65535 · 保存后重启内核"
-            if lines:
-                self.box(y, 2, len(lines)+2, w-4, "已保存链接", True)
-                for j, line in enumerate(lines):
-                    self.put(y+1+j, 4, line)
-                y += len(lines)+2
             self.put(y, 3, note, "dim", end=w-1)
 
     def listing(self, items):
@@ -877,6 +953,10 @@ class App:
         if self.failure:
             title, color = "操作失败", "red"
             body, hint = self.failure, "按任意键关闭"
+        elif self.dialog == "删除订阅":
+            title, color = "确认删除订阅", "yellow"
+            body = f"删除「{self.subscriptions[self.index]['name']}」？"
+            hint = "y 确认删除 / 其他键取消"
         elif self.pending_switch:
             mode, _, owner, *target = self.pending_switch
             title, color = "确认切换内核模式", "cyan"
@@ -946,9 +1026,10 @@ class App:
             hint = "Enter 提交 Esc 取消 Backspace 删除"
             if self.tab == "订阅":
                 if not self.dialog:
-                    hint = "↑↓ 选框 输入/Enter 编辑 Tab 切页 ? 帮助 q 退出"
+                    hint = "↑↓ 选择 Enter 切换 r 刷新 a 添加 e 改名 d 删除 l 本地 Tab 切页 ? 帮助"
                 else:
-                    hint += " ↑↓ 换框"
+                    if self.dialog == "编辑":
+                        hint += " ↑↓ 换框"
         elif self.tab == "设置":
             hint = ("Enter/←→ 切换系统代理  t 打开代理终端  ↑↓ 选择  Tab 切页"
                     if self.index == len(PORTS) else "↑↓ 选择 Enter 保存端口 Esc 恢复端口 Tab 切页")
@@ -960,10 +1041,12 @@ class App:
             hint = "←→/hl 横滚 ↑↓ 浏览 PgUp/PgDn 翻页 g/G 首尾 r 刷新 Tab 切页 ? 帮助 q 退出"
         if self.w < 68 and not self.dialog:
             action = {"节点": "/ 搜索 t 测速", "测试": "t 全测",
-                      "订阅": "Enter 编辑", "设置": "Enter 确认"}.get(self.tab, "Enter 执行")
+                      "订阅": "Enter 切换 a 添加", "设置": "Enter 确认"}.get(self.tab, "Enter 执行")
             hint = f"Tab 切页 {action} ? 帮助 q 退出"
             if self.tab == "日志":
                 hint = "←→/hl 横滚 r 刷新 Tab 切页 q 退出"
+            elif self.tab == "订阅":
+                hint = "↑↓选 Enter切换 a加 r刷 e改 d删 l本地 ?帮助"
         if self.tab == "状态" and self.index == ACTIONS.index("策略组") and self.w < 57:
             hint = "← → 切组，Enter 选节点"
         x = 1
@@ -971,16 +1054,17 @@ class App:
             x = self.put(self.h-1, x, token+" ", "dim" if i%2 else "cyan", 0 if i%2 else BOLD)
         if self.frame_height < 3 or self.content_width < 5:
             self.cursor = None
-        elif self.failure or self.dialog == "确认":
+        elif self.failure or self.dialog in ("确认", "删除订阅"):
             self.cursor = None
             self.popup()
         elif self.dialog == "帮助":
             self.cursor = None
             self.help_panel()
-        elif self.dialog == "搜索":
+        elif self.dialog in ("搜索", "添加订阅", "修改名称"):
             w = min(64, self.content_width)
             x, y = self.centered(w, 3)
-            self.field(y, x, w, "搜索节点 · 留空清除", self.value, True)
+            title = "搜索节点 · 留空清除" if self.dialog == "搜索" else self.dialog + " · 名称留空使用域名"
+            self.field(y, x, w, title, self.value, True)
         elif not self.dialog:
             if time.monotonic() < self.notice_until:
                 self.toast(self.notice_text)
@@ -996,7 +1080,10 @@ class App:
 
     def edit(self, raw, key):
         dialog = self.dialog
-        if dialog == "确认":
+        if dialog == "删除订阅":
+            if raw == "y":
+                self.submit(panel.manage_subscription, "delete", self.subscriptions[self.index]["id"])
+        elif dialog == "确认":
             switch, self.pending_switch = self.pending_switch, None
             if raw == "y":
                 if switch:
@@ -1008,7 +1095,12 @@ class App:
                     self.submit(panel.clean_runtime)
         elif key == "enter":
             value = self.value.strip()
-            if dialog == "搜索":
+            if dialog == "添加订阅":
+                self.submit(panel.manage_subscription, "add", None, value, self.fields[0].strip())
+                self.submitted_field = (0, self.fields[0])
+            elif dialog == "修改名称":
+                self.submit(panel.manage_subscription, "rename", self.subscriptions[self.index]["id"], value)
+            elif dialog == "搜索":
                 self.query = value
                 self.index = self.top = 0
                 self.refilter()
@@ -1078,15 +1170,57 @@ class App:
                 self.measure_status = f"测速中 0/{len(self.rows)}"
 
     def form_key(self, raw, key):
-        i = self.index
+        n = len(self.subscriptions)
+        if self.job and self.subscription_job:
+            self.busy()
+            return
+        editing = self.dialog == "编辑"
+        if not editing:
+            if key in ("up", "down", "next", "prev"):
+                step = 1 if key in ("down", "next") else -1
+                self.index = min(n+1, max(0, self.index+step))
+                return
+            if key in ("a", "l"):
+                self.index = n + int(key == "l")
+                self.dialog = "编辑"
+                return
+            if self.index < n:
+                item = self.subscriptions[self.index]
+                if self.busy():
+                    return
+                if key in ("enter", "r"):
+                    self.submit(panel.manage_subscription, "refresh" if key == "r" else "switch", item["id"])
+                elif key == "d":
+                    if item["id"] == self.active_id:
+                        self.notify("删除失败：请先切换到其他订阅")
+                    else:
+                        self.dialog = "删除订阅"
+                        self.popup_start = time.monotonic()
+                elif key == "e":
+                    self.dialog, self.value = "修改名称", item["name"]
+                elif raw in ("h", "H"):  # 直接粘贴 HTTP(S) 地址
+                    self.index, self.dialog = n, "编辑"
+                    self.fields[0] = raw
+                return
+        i = self.index-n
         if key in ("up", "down", "next", "prev") and isinstance(raw, int):
-            self.index = int(key in ("down", "next"))
             self.dialog = ""
+            self.form_key(raw, key)
         elif key == "esc":
             self.fields[i] = self.dialog = ""
-        elif key == "enter" and (self.dialog or self.fields[i]):
-            if not self.busy():
-                self.submit((panel.update_subscription, import_file)[i], self.fields[i].strip())
+        elif key == "enter" and (editing or self.fields[i]):
+            if self.busy():
+                return
+            value = self.fields[i].strip()
+            if i == 0 and value:
+                try:
+                    self.value = panel.subscription_domain(value)
+                except ValueError as error:
+                    self.notify(f"添加失败：{error}")
+                    return
+                self.dialog = "添加订阅"
+            else:
+                self.submit(import_file if i else panel.update_subscription, value)
                 self.submitted_field = (i, self.fields[i])
                 self.dialog = ""
         elif key in ("enter", "erase") or isinstance(raw, str) and raw.isprintable():
@@ -1131,9 +1265,9 @@ class App:
         if self.tab == "设置" and key not in ("tab", "backtab", "q", "?", "r"):
             self.port_key(raw, key)
             return
-        if self.tab == "订阅" and key not in ("tab", "backtab"):
+        if self.tab == "订阅" and self.dialog in ("", "编辑") and key not in ("tab", "backtab"):
             # 编辑期间，字母快捷键也是链接或路径的一部分。
-            if self.dialog or raw not in ("q", "?", "r", "j", "k"):
+            if self.dialog or raw not in ("q", "?"):
                 self.form_key(raw, key)
                 return
         if self.dialog == "编辑":

@@ -16,6 +16,7 @@ from pathlib import Path
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 BASE_DIR = os.path.abspath(os.environ.get("CLASH_DIR") or os.path.dirname(os.path.abspath(__file__)))
 CORE_BIN = os.path.join(BASE_DIR, "clash")
@@ -184,7 +185,7 @@ def core_status():
         "core_installed": os.path.isfile(CORE_BIN) and os.access(CORE_BIN, os.X_OK),
         "config_exists": os.path.isfile(CONFIG),
         "tun_config_exists": os.path.isfile(TUN_CONFIG),
-        "subscription_saved": os.path.isfile(SUB_FILE),
+        "subscription_saved": os.path.isfile(SUB_FILE) or subscription_path().is_file(),
         "geoip_ready": os.path.isfile(os.path.join(BASE_DIR, "geoip.metadb")),
         "geosite_ready": os.path.isfile(os.path.join(BASE_DIR, "geosite.dat")),
         "proxy_listening": proxy,
@@ -713,11 +714,7 @@ def normalize_subscription(raw_text):
 def apply_subscription(raw_text):
     base_yaml = normalize_subscription(raw_text)
     for path, tun in ((CONFIG, False), (TUN_CONFIG, True)):
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(finalize_yaml(base_yaml, tun))
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        write_private(Path(path), finalize_yaml(base_yaml, tun).encode())
     node_count = len(re.findall(r"(?m)^\s*-\s*name:", base_yaml)) or None
     return {"ok": True, "message": "配置已更新（普通 + TUN 双份）", "nodes_hint": node_count}
 
@@ -728,7 +725,7 @@ def fetch_subscription(url):
         "Accept": "text/plain, application/yaml, application/x-yaml, */*"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 直连，不绕本机代理
     with opener.open(req, timeout=30) as resp:
-        return resp.read().decode("utf-8", "ignore")
+        return resp.read().decode("utf-8", "ignore"), parse_traffic(resp.headers.get("subscription-userinfo"))
 
 
 # ---------------------------------------------------------------- 内核控制接口
@@ -1032,21 +1029,157 @@ def restart_core(mode=None):
     return start_core(mode)
 
 
+def subscription_path():
+    return Path(SUB_FILE).with_name("subscriptions.json")
+
+
+def subscription_domain(url):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("请输入有效的 HTTP(S) 订阅链接")
+    return parts.hostname
+
+
+def new_subscription(url, name=""):
+    domain = subscription_domain(url)
+    return dict(id=uuid.uuid4().hex, name=name.strip() or domain, url=url,
+                updated=None, traffic=None)
+
+
+def save_subscriptions(state):
+    if not state["subscriptions"]:
+        subscription_path().unlink(missing_ok=True)
+        return
+    data = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+    write_private(subscription_path(), data.encode())
+
+
+def load_subscriptions():
+    path = subscription_path()
+    if path.exists():
+        if path.stat().st_mode & 0o777 != 0o600:
+            path.chmod(0o600)
+        state = json.loads(path.read_text(encoding="utf-8"))
+        for item in state["subscriptions"]:
+            subscription_domain(item["url"])
+            if not item["name"] or not item["id"]:
+                raise ValueError("订阅名称或 ID 为空")
+        return state
+    state = dict(active_id=None, subscriptions=[])
+    legacy = Path(SUB_FILE)
+    if legacy.is_file():
+        url = legacy.read_text(encoding="utf-8").strip()
+        if url:
+            item = new_subscription(url)
+            state = dict(active_id=item["id"], subscriptions=[item])
+            save_subscriptions(state)
+            legacy.unlink()
+    return state
+
+
+def parse_traffic(header):
+    values = {}
+    for field in (header or "").split(";"):
+        key, _, value = field.partition("=")
+        if re.fullmatch(r"[0-9]{1,20}", value.strip()):
+            values[key.strip().lower()] = int(value)
+    if not values.get("total") or not {"upload", "download"} <= values.keys():
+        return None
+    return {key: values.get(key) for key in ("upload", "download", "total", "expire")}
+
+
+def install_subscription(state, raw, restart=True):
+    paths = [Path(CONFIG), Path(TUN_CONFIG)]
+    before = {p: p.read_bytes() if p.exists() else None for p in paths}
+    mode = None
+    restarted = False
+    try:
+        result = apply_subscription(raw)
+        if restart:
+            pid = read_pid()
+            if pid_alive(pid) or (pid := effective_pid()) is not None:
+                mode = pid_mode(pid) or "normal"
+                restart_core(mode)
+                restarted = True
+                result["message"] += "，内核已自动重启生效"
+        if state is not None:
+            save_subscriptions(state)
+        return result
+    except Exception as error:
+        failures = []
+        for path, data in before.items():
+            try:
+                if not path.exists() or path.read_bytes() != data:
+                    apply_file(path, data)
+            except OSError as exc:
+                failures.append(str(exc))
+        if mode and not failures:
+            try:
+                if restarted:
+                    restart_core(mode)
+                elif effective_pid() is None:
+                    start_core(mode)
+            except Exception as exc:
+                failures.append(str(exc))
+        if failures:
+            raise RuntimeError(f"{error}，回滚异常：{'、'.join(failures)}") from error
+        raise
+
+
+def import_local(raw):
+    state = load_subscriptions()
+    if not state["active_id"]:
+        return install_subscription(None, raw, restart=False)
+    state["active_id"] = None
+    return install_subscription(state, raw, restart=False)
+
+
+def manage_subscription(action, item_id=None, name="", url=""):
+    state = load_subscriptions()
+    items = state["subscriptions"]
+    if action == "add":
+        if any(row["url"] == url for row in items):
+            raise ValueError("该订阅链接已保存")
+        item = new_subscription(url, name)
+        items.append(item)
+        if len(items) == 1:
+            action = "switch"
+    else:
+        item = next((row for row in items if row["id"] == item_id), None)
+        if not item:
+            raise ValueError("未找到订阅")
+    active = state["active_id"] == item["id"]
+    if action == "delete":
+        if active:
+            raise ValueError("请先切换到其他订阅，再删除当前订阅")
+        items.remove(item)
+        message = "已删除订阅"
+    elif action == "rename":
+        item["name"] = name.strip() or subscription_domain(item["url"])
+        message = "已修改订阅名称"
+    elif action in ("add", "switch", "refresh"):
+        response = fetch_subscription(item["url"])
+        raw, traffic = response if isinstance(response, tuple) else (response, None)
+        item.update(updated=int(time.time()), traffic=traffic)
+        if action == "switch" or active:
+            state["active_id"] = item["id"]
+            return install_subscription(state, raw)
+        normalize_subscription(raw)
+        message = "已添加订阅" if action == "add" else "已刷新订阅"
+    else:
+        raise ValueError("未知订阅操作")
+    save_subscriptions(state)
+    return {"ok": True, "message": message}
+
+
 def update_subscription(url):
-    if url:
-        with open(SUB_FILE, "w", encoding="utf-8") as f:
-            f.write(url + "\n")
-        os.chmod(SUB_FILE, 0o600)
-    elif os.path.isfile(SUB_FILE):
-        with open(SUB_FILE, encoding="utf-8") as f:
-            url = f.read().strip()
+    state = load_subscriptions()
+    for item in state["subscriptions"]:
+        if item["url"] == url or (not url and item["id"] == state["active_id"]):
+            return manage_subscription("switch", item["id"])
     if not url:
         raise ValueError("请填写订阅链接")
-    result = apply_subscription(fetch_subscription(url))
-    if pid_alive(read_pid()):
-        restart_core(pid_mode(read_pid()) or "normal")
-        result["message"] += "，内核已自动重启生效"
-    return result
+    return manage_subscription("add", url=url)
 
 
 def select_node(group, name):
@@ -1067,7 +1200,7 @@ def set_mode(mode):
 def clean_runtime():
     stop_core()
     removed = []
-    for name in ("config.yaml", "config-tun.yaml", "subscription.url",
+    for name in ("config.yaml", "config-tun.yaml", "subscription.url", "subscriptions.json",
                  "clash.pid", "clash.log", "cache.db", "cache.db-shm",
                  "cache.db-wal", "panel.token"):
         p = os.path.join(BASE_DIR, name)

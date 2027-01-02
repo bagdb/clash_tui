@@ -1,0 +1,173 @@
+import curses
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import panel
+import tui
+
+
+class SubscriptionTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for key, filename in (("SUB_FILE", "subscription.url"), ("CONFIG", "config.yaml"),
+                              ("TUN_CONFIG", "config-tun.yaml"), ("PID_FILE", "clash.pid")):
+            self.replace(key, str(self.root / filename))
+        self.replace("effective_pid", None)
+        self.fetch = self.replace("fetch_subscription", ("trojan://pw@a.example:443#A", None))
+
+    def replace(self, key, value):
+        target = patch.object(panel, key, value) if isinstance(value, str) else patch.object(panel, key, return_value=value)
+        self.addCleanup(target.stop)
+        return target.start()
+
+    def test_migrate_once(self):
+        legacy = Path(panel.SUB_FILE)
+        legacy.write_text("https://a.example/path?token=test\n")
+        state = panel.load_subscriptions()
+        first, = state["subscriptions"]
+        self.assertEqual(first["name"], "a.example")
+        self.assertEqual(state["active_id"], first["id"])
+        self.assertFalse(legacy.exists())
+        self.assertEqual(panel.load_subscriptions(), state)
+        self.assertEqual((self.root / "subscriptions.json").stat().st_mode & 0o777, 0o600)
+
+    def add_two(self):
+        for domain in ("a", "b"):
+            panel.manage_subscription("add", url=f"https://{domain}.example/sub")
+        a, b = panel.load_subscriptions()["subscriptions"]
+        return a["id"], b["id"]
+
+    def files(self):
+        return {p.name: p.read_bytes() for p in self.root.iterdir()}
+
+    def test_switch_and_refresh(self):
+        a, b = self.add_two()
+        before = self.files()
+        traffic = panel.parse_traffic("upload=2;download=3;total=10;expire=99")
+        self.fetch.return_value = ("trojan://pw@b.example:443#B", traffic)
+        with patch("panel.time.time", return_value=100):
+            panel.manage_subscription("refresh", b)
+        state = panel.load_subscriptions()
+        self.assertEqual(state["active_id"], a)
+        self.assertEqual(state["subscriptions"][1]["traffic"], traffic)
+        self.assertEqual(state["subscriptions"][1]["updated"], 100)
+        for config in ("config.yaml", "config-tun.yaml"):
+            self.assertEqual(self.files()[config], before[config])
+        panel.manage_subscription("switch", b)
+        self.assertEqual(panel.load_subscriptions()["active_id"], b)
+        for filename in (panel.CONFIG, panel.TUN_CONFIG):
+            self.assertIn("b.example", Path(filename).read_text())
+            self.assertIn("fake-ip", Path(filename).read_text())
+        self.fetch.return_value = ("trojan://pw@c.example:443#C", None)
+        panel.manage_subscription("refresh", b)
+        self.assertIn("c.example", Path(panel.CONFIG).read_text())
+        self.assertIsNone(panel.load_subscriptions()["subscriptions"][1]["traffic"])
+
+    def test_edit_and_delete(self):
+        a, b = self.add_two()
+        with self.assertRaises(ValueError):
+            panel.manage_subscription("delete", a)
+        panel.manage_subscription("rename", b, "备用")
+        self.assertEqual(panel.load_subscriptions()["subscriptions"][1]["name"], "备用")
+        panel.manage_subscription("delete", b)
+        self.assertEqual(len(panel.load_subscriptions()["subscriptions"]), 1)
+        panel.import_local("trojan://pw@local.example:443#Local")
+        self.assertIsNone(panel.load_subscriptions()["active_id"])
+
+    def test_failed_download_and_parse(self):
+        a, b = self.add_two()
+        before = self.files()
+        self.fetch.side_effect = [TimeoutError(), TimeoutError(), ("", None)]
+        for action, target in (("switch", b), ("refresh", a), ("switch", b)):
+            with self.assertRaises((TimeoutError, ValueError)):
+                panel.manage_subscription(action, target)
+            self.assertEqual(before, self.files())
+
+    def test_restart_failure(self):
+        a, b = self.add_two()
+        before = self.files()
+        self.fetch.return_value = ("trojan://pw@b.example:443#B", None)
+        panel.effective_pid.side_effect = [42, None]
+        with patch("panel.pid_mode", return_value="tun"), patch("panel.restart_core", side_effect=RuntimeError("重启失败")), patch("panel.start_core") as start:
+            with self.assertRaisesRegex(RuntimeError, "重启失败"):
+                panel.manage_subscription("switch", b)
+            start.assert_called_once_with("tun")
+        self.assertEqual(before, self.files())
+
+    def test_traffic(self):
+        for header in (None, "", "total=0;download=1;upload=2", "upload=x;download=2;total=4"):
+            self.assertIsNone(panel.parse_traffic(header))
+        data = panel.parse_traffic(" Download = 2147483648; upload=1073741824; total=4294967296; expire=2000000000")
+        self.assertEqual(data["expire"], 2000000000)
+        self.assertIn("3GB/4GB", tui.traffic_line(data))
+
+    @patch("tui.palette", return_value={})
+    @patch("panel.core_status", return_value={})
+    def test_card_keys(self, status, palette):
+        a, b = self.add_two()
+        app = tui.App(None, None)
+        self.addCleanup(app.measure_pool.shutdown)
+        app.tab = "订阅"
+        app.submit = Mock()
+        app.handle(curses.KEY_DOWN)
+        app.handle("r")
+        app.submit.assert_called_with(panel.manage_subscription, "refresh", b)
+        app.handle("\n")
+        app.submit.assert_called_with(panel.manage_subscription, "switch", b)
+        app.handle("d")
+        app.handle("y")
+        app.submit.assert_called_with(panel.manage_subscription, "delete", b)
+        for key in "ahttps://c.example/q?d=r\n\n":
+            app.handle(key)
+        app.submit.assert_called_with(panel.manage_subscription, "add", None, "c.example", "https://c.example/q?d=r")
+
+    @patch("tui.palette", return_value={})
+    @patch("panel.core_status", return_value={})
+    def test_card_layout(self, status, palette):
+        self.add_two()
+        app = tui.App(None, None)
+        self.addCleanup(app.measure_pool.shutdown)
+        app.tab = "订阅"
+        app.subscriptions[0]["traffic"] = panel.parse_traffic("upload=0;download=1073741824;total=2147483648")
+        app.put = Mock()
+        app.start, app.h, app.w = 3, 24, 80
+        app.form()
+        lines = [call.args[2] for call in app.put.call_args_list]
+        self.assertIn("https://a.example/sub", lines)
+        self.assertIn("https://b.example/sub", lines)
+        self.assertEqual(sum("激活中" in line for line in lines), 1)
+        self.assertEqual(sum("GB/" in line for line in lines), 1)
+        for height in range(10, 25):
+            app.h, app.w = height, 40
+            for app.index in range(4):
+                app.put.reset_mock()
+                app.form()
+                self.assertTrue(all(3 <= call.args[0] < height-2 for call in app.put.call_args_list))
+                self.assertIn("▶", [call.args[2] for call in app.put.call_args_list])
+
+    def test_storage_failure_rolls_back_configs(self):
+        _, b = self.add_two()
+        before = self.files()
+        self.fetch.return_value = ("trojan://pw@b.example:443#B", None)
+        with patch("panel.save_subscriptions", side_effect=OSError("写入失败")):
+            with self.assertRaises(OSError):
+                panel.manage_subscription("switch", b)
+        self.assertEqual(before, self.files())
+
+
+class DownloadTest(unittest.TestCase):
+    @patch("urllib.request.build_opener")
+    def test_userinfo_response(self, opener):
+        from email.message import Message
+        response = opener.return_value.open.return_value.__enter__.return_value
+        response.read.return_value = b"proxies: []"
+        response.headers = Message()
+        response.headers["Subscription-Userinfo"] = "upload=2; download=5; total=10"
+        raw, traffic = panel.fetch_subscription("https://a.example/sub")
+        self.assertEqual(raw, "proxies: []")
+        self.assertEqual(traffic, dict(upload=2, download=5, total=10, expire=None))
+        self.assertEqual(opener.call_args.args[0].proxies, {})
