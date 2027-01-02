@@ -1,6 +1,7 @@
 """Clash/Mihomo 终端界面的内核管理、订阅、节点和代理设置。"""
 import base64
 import concurrent.futures
+import http.client
 import json
 import os
 import pwd
@@ -727,7 +728,28 @@ SUBSCRIPTION_USER_AGENTS = (
 
 
 def fetch_subscription(url):
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 直连，不绕本机代理
+    try:
+        return _download_subscription(url, {})
+    except (OSError, http.client.HTTPException) as direct_error:
+        if isinstance(direct_error, urllib.error.HTTPError) and direct_error.code not in (403, 406):
+            raise
+        try:
+            port = MIXED_PORT
+            if port_open(port):
+                proxy = f"http://127.0.0.1:{port}"
+                result = _download_subscription(url, {"http": proxy, "https": proxy})
+                if isinstance(direct_error, urllib.error.HTTPError):
+                    direct_error.close()
+                return result
+        except urllib.error.HTTPError as proxy_error:
+            proxy_error.close()
+        except (OSError, http.client.HTTPException):
+            pass
+        raise
+
+
+def _download_subscription(url, proxies):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
     for attempt, ua in enumerate(SUBSCRIPTION_USER_AGENTS, start=1):
         req = urllib.request.Request(url, headers={
             "User-Agent": ua,

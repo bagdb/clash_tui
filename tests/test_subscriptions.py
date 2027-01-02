@@ -35,9 +35,11 @@ class FetchSubscriptionTest(unittest.TestCase):
                 self.assertEqual(traffic, dict(upload=1, download=2, total=10, expire=99))
 
     @patch("panel.urllib.request.build_opener")
-    def test_stop_on_last_attempt_or_other_error(self, build):
+    @patch("panel.port_open", return_value=False)
+    def test_stop_on_last_attempt_or_other_error(self, reachable, build):
         for codes in ([406, 403, 403], [403, 500], [404]):
             with self.subTest(codes=codes):
+                reachable.reset_mock()
                 request = build.return_value.open
                 request.reset_mock()
                 errors = [self.error(code) for code in codes]
@@ -47,6 +49,52 @@ class FetchSubscriptionTest(unittest.TestCase):
                 self.assertIs(raised.exception, errors[-1])
                 self.assertEqual(request.call_count, len(codes))
                 raised.exception.close()
+                if codes[-1] == 403:
+                    reachable.assert_called_once_with(panel.MIXED_PORT)
+                else:
+                    reachable.assert_not_called()
+
+    @patch("panel.MIXED_PORT", 17890)
+    @patch("panel.port_open", return_value=True)
+    @patch("panel.urllib.request.build_opener")
+    def test_proxy_restarts_agent_chain(self, build, reachable):
+        response = BytesIO(b"proxies: []")
+        response.headers = {"subscription-userinfo": "upload=1; download=2; total=10"}
+        request = build.return_value.open
+        request.side_effect = [self.error(c) for c in (403, 403, 406, 406, 403)] + [response]
+        raw, traffic = panel.fetch_subscription(self.url)
+        self.assertEqual(raw, "proxies: []")
+        self.assertEqual(traffic["total"], 10)
+        reachable.assert_called_once_with(17890)
+        proxy = "http://127.0.0.1:17890"
+        self.assertEqual([call.args[0].proxies for call in build.call_args_list],
+                         [{}, {"http": proxy, "https": proxy}])
+        self.assertEqual([call.args[0].get_header("User-agent") for call in request.call_args_list],
+                         list(panel.SUBSCRIPTION_USER_AGENTS) * 2)
+
+    @patch("panel.port_open", return_value=True)
+    @patch("panel.urllib.request.build_opener")
+    def test_proxy_failure_preserves_connection_error(self, build, reachable):
+        original = ConnectionRefusedError("direct connection refused")
+        request = build.return_value.open
+        request.side_effect = [original] + [self.error(403) for _ in range(3)]
+        with self.assertRaises(ConnectionRefusedError) as raised:
+            panel.fetch_subscription(self.url)
+        self.assertIs(raised.exception, original)
+        self.assertEqual(request.call_count, 4)
+        self.assertEqual(build.call_count, 2)
+
+    @patch("panel.port_open", return_value=True)
+    @patch("panel.urllib.request.build_opener")
+    def test_proxy_timeout_preserves_last_direct_http_error(self, build, reachable):
+        original = self.error(403)
+        self.addCleanup(original.close)
+        request = build.return_value.open
+        request.side_effect = [self.error(403), self.error(406), original, TimeoutError()]
+        with self.assertRaises(HTTPError) as raised:
+            panel.fetch_subscription(self.url)
+        self.assertIs(raised.exception, original)
+        self.assertEqual(request.call_count, 4)
 
 
 class SubscriptionTest(unittest.TestCase):
