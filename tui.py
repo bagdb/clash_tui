@@ -319,7 +319,8 @@ def snapshot():
 
 
 def import_file(path):
-    return panel.import_local(Path(path).expanduser().read_text(encoding="utf-8-sig"))
+    path = Path(path).expanduser()
+    return panel.import_local(path.read_text(encoding="utf-8-sig"), path.name)
 
 
 def measure(names, events, cancel):
@@ -573,6 +574,10 @@ class App:
                     self.delays.clear()
                     if self.tab == "订阅":
                         self.index = min(self.index, max(0, len(self.subscriptions)-1))
+                        if result.get("imported_id") and not self.dialog:
+                            self.index = next(i for i, row in enumerate(self.subscriptions)
+                                              if row["id"] == result["imported_id"])
+                            self.dialog, self.value = "本地订阅名称", self.subscriptions[self.index]["name"]
                 if self.submitted_field and message_level(result["message"]) != "red":
                     i, value = self.submitted_field
                     if self.fields[i] == value:
@@ -809,11 +814,13 @@ class App:
                 # 为选中项及之前的每张卡片预留一行链接和可选流量条。
                 reserved = max(0, selected-i) * 4
                 limit = max(1, budget - 2 - int(show_bar) - reserved)
-                links = wrap_cells(item["url"], w-9)[:limit]
+                links = wrap_cells(item["url"] or "未设置链接 · 按 u 编辑", w-9)[:limit]
                 height = 2 + len(links) + int(show_bar)
                 mark = "● 激活中 " if active else ""
-                domain = panel.subscription_domain(item["url"])
+                domain = panel.subscription_domain(item["url"]) if item["url"] else item["name"]
                 label = item["name"] + (" · " + domain if domain != item["name"] else "")
+                if item.get("source") == "local":
+                    mark += "本地 "
                 title = f"{mark}{i+1}/{n}  {relative_time(item.get('updated'))}  {label}"
                 self.box(y, 2, height, w-4, title, color="green" if active else "cyan" if focus else "dim")
                 if focus:
@@ -834,7 +841,7 @@ class App:
             self.field(y, 2, w-4, label, self.fields[i], focus)
             y += 3
         if y < self.h-3:
-            self.put(y, 3, "本地导入后，运行中的内核需手动重启", "dim", end=w-1)
+            self.put(y, 3, "本地卡片按 u 编辑链接 · 首次导入后需手动重启运行中的内核", "dim", end=w-1)
 
     def form(self):
         if self.tab == "订阅":
@@ -1060,10 +1067,11 @@ class App:
         elif self.dialog == "帮助":
             self.cursor = None
             self.help_panel()
-        elif self.dialog in ("搜索", "添加订阅", "修改名称"):
+        elif self.dialog in ("搜索", "添加订阅", "修改名称", "本地订阅名称", "本地订阅链接"):
             w = min(64, self.content_width)
             x, y = self.centered(w, 3)
-            title = "搜索节点 · 留空清除" if self.dialog == "搜索" else self.dialog + " · 名称留空使用域名"
+            title = {"搜索": "搜索节点 · 留空清除", "本地订阅名称": "本地订阅名称 · 留空保留原名",
+                     "本地订阅链接": "本地订阅链接 · 留空清除"}.get(self.dialog, self.dialog + " · 名称留空使用域名")
             self.field(y, x, w, title, self.value, True)
         elif not self.dialog:
             if time.monotonic() < self.notice_until:
@@ -1098,7 +1106,9 @@ class App:
             if dialog == "添加订阅":
                 self.submit(panel.manage_subscription, "add", None, value, self.fields[0].strip())
                 self.submitted_field = (0, self.fields[0])
-            elif dialog == "修改名称":
+            elif dialog == "本地订阅链接":
+                self.submit(panel.manage_subscription, "link", self.subscriptions[self.index]["id"], "", value)
+            elif dialog in ("修改名称", "本地订阅名称"):
                 self.submit(panel.manage_subscription, "rename", self.subscriptions[self.index]["id"], value)
             elif dialog == "搜索":
                 self.query = value
@@ -1197,7 +1207,10 @@ class App:
                         self.dialog = "删除订阅"
                         self.popup_start = time.monotonic()
                 elif key == "e":
-                    self.dialog, self.value = "修改名称", item["name"]
+                    self.dialog = "本地订阅名称" if item.get("source") == "local" else "修改名称"
+                    self.value = item["name"]
+                elif key == "u" and item.get("source") == "local":
+                    self.dialog, self.value = "本地订阅链接", item["url"]
                 elif raw in ("h", "H"):  # 直接粘贴 HTTP(S) 地址
                     self.index, self.dialog = n, "编辑"
                     self.fields[0] = raw

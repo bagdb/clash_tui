@@ -135,7 +135,9 @@ class NavigationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "订阅.yaml"
             path.write_text("proxies: []", encoding="utf-8-sig")
-            tui.import_file(str(path))
+            with patch("panel.SUB_FILE", str(path.parent / "subscription.url")):
+                tui.import_file(str(path))
+                self.assertEqual(tui.panel.load_subscriptions()["subscriptions"][0]["name"], path.name)
         apply.assert_called_once_with("proxies: []")
 
 

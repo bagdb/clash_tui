@@ -164,8 +164,97 @@ class SubscriptionTest(unittest.TestCase):
         self.assertEqual(panel.load_subscriptions()["subscriptions"][1]["name"], "备用")
         panel.manage_subscription("delete", b)
         self.assertEqual(len(panel.load_subscriptions()["subscriptions"]), 1)
-        panel.import_local("trojan://pw@local.example:443#Local")
-        self.assertIsNone(panel.load_subscriptions()["active_id"])
+
+    def test_local_card(self):
+        online, _ = self.add_two()
+        raw = "trojan://pw@local.example:443#Local"
+        local = panel.import_local(raw, "离线")["imported_id"]
+        state = panel.load_subscriptions()
+        self.assertEqual(state["active_id"], local)
+        self.assertEqual(state["subscriptions"][-1]["source"], "local")
+        path = self.root / "subscriptions-cache" / (local + ".yaml")
+        self.assertEqual(path.read_text(), raw)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        panel.manage_subscription("switch", online)
+        self.fetch.reset_mock()
+        with self.assertRaisesRegex(ValueError, "重新本地导入"):
+            panel.manage_subscription("refresh", local)
+        panel.manage_subscription("link", local, url="https://local.example/sub")
+        with patch("panel.effective_pid", return_value=42), patch("panel.pid_mode", return_value="tun"), patch("panel.restart_core") as restart:
+            panel.manage_subscription("switch", local)
+            restart.assert_called_once_with("tun")
+        self.fetch.assert_not_called()
+        for config in (panel.CONFIG, panel.TUN_CONFIG):
+            self.assertIn("local.example", Path(config).read_text())
+            self.assertIn("fake-ip", Path(config).read_text())
+        panel.manage_subscription("switch", online)
+        before = Path(panel.CONFIG).read_bytes()
+        panel.manage_subscription("refresh", local)
+        self.assertEqual(path.read_text(), self.fetch.return_value[0])
+        self.assertEqual(Path(panel.CONFIG).read_bytes(), before)
+        self.assertEqual(panel.load_subscriptions()["active_id"], online)
+        with patch("panel.save_subscriptions", side_effect=OSError("写入失败")):
+            with self.assertRaises(OSError):
+                panel.manage_subscription("delete", local)
+        self.assertEqual(path.read_text(), self.fetch.return_value[0])
+        panel.manage_subscription("delete", local)
+        self.assertFalse(path.exists())
+        self.assertEqual(len(panel.load_subscriptions()["subscriptions"]), 2)
+
+    def test_local_refresh(self):
+        raw = "trojan://pw@local.example:443#Local"
+        local = panel.import_local(raw, url="https://local.example/sub")["imported_id"]
+        path = panel.local_cache_path(local)
+        before = panel.load_subscriptions()
+        self.fetch.side_effect = [TimeoutError(), ("", None)]
+        for error in (RuntimeError, ValueError):
+            with self.assertRaisesRegex(error, "保留本地缓存"):
+                panel.manage_subscription("refresh", local)
+            self.assertEqual(path.read_text(), raw)
+            self.assertEqual(panel.load_subscriptions(), before)
+        self.fetch.side_effect = None
+        updated = "trojan://pw@new.example:443#New"
+        traffic = panel.parse_traffic("upload=1;download=2;total=3")
+        self.fetch.return_value = updated, traffic
+        panel.manage_subscription("refresh", local)
+        self.assertEqual(path.read_text(), updated)
+        self.assertEqual(panel.load_subscriptions()["subscriptions"][0]["traffic"], traffic)
+        self.assertIn("new.example", Path(panel.CONFIG).read_text())
+
+    def test_local_restart_rollback(self):
+        raw = "trojan://pw@local.example:443#Local"
+        local = panel.import_local(raw, url="https://local.example/sub")["imported_id"]
+        before = panel.load_subscriptions()
+        panel.effective_pid.side_effect = [42, None]
+        with patch("panel.pid_mode", return_value="tun"), patch("panel.restart_core", side_effect=RuntimeError("重启失败")), patch("panel.start_core"):
+            with self.assertRaisesRegex(RuntimeError, "重启失败"):
+                panel.manage_subscription("refresh", local)
+        self.assertEqual(panel.local_cache_path(local).read_text(), raw)
+        self.assertEqual(panel.load_subscriptions(), before)
+        self.assertIn("local.example", Path(panel.CONFIG).read_text())
+
+    @patch("tui.palette", return_value={})
+    @patch("panel.core_status", return_value={})
+    def test_import_dialog_and_download_hint(self, status, palette):
+        pool = Mock()
+        app = tui.App(None, pool)
+        self.addCleanup(app.measure_pool.shutdown)
+        app.tab = "订阅"
+        path = self.root / "本地.yaml"
+        path.write_text("trojan://pw@local.example:443#Local")
+        pool.submit.return_value.result.return_value = tui.import_file(path)
+        for key in "l" + str(path) + "\n":
+            app.handle(key)
+        pool.submit.assert_called_with(tui.import_file, str(path))
+        app.poll()
+        self.assertEqual(app.dialog, "本地订阅名称")
+        self.assertEqual(app.value, path.name)
+        app.handle("\x1b")
+        app.handle("u")
+        self.assertEqual(app.dialog, "本地订阅链接")
+        self.fetch.side_effect = TimeoutError()
+        with self.assertRaisesRegex(RuntimeError, "本地导入"):
+            panel.manage_subscription("add", url="https://blocked.example")
 
     def test_failed_download_and_parse(self):
         a, b = self.add_two()

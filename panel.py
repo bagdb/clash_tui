@@ -1098,7 +1098,10 @@ def load_subscriptions():
             path.chmod(0o600)
         state = json.loads(path.read_text(encoding="utf-8"))
         for item in state["subscriptions"]:
-            subscription_domain(item["url"])
+            if item.get("source") == "local":
+                local_cache_path(item["id"])
+            if item.get("source") != "local" or item["url"]:
+                subscription_domain(item["url"])
             if not item["name"] or not item["id"]:
                 raise ValueError("订阅名称或 ID 为空")
         return state
@@ -1163,18 +1166,45 @@ def install_subscription(state, raw, restart=True):
         raise
 
 
-def import_local(raw):
+def local_cache_path(item_id):
+    if not re.fullmatch(r"[0-9a-f]{32}", item_id):
+        raise ValueError("本地订阅 ID 无效")
+    return subscription_path().parent / "subscriptions-cache" / (item_id + ".yaml")
+
+
+def save_local_content(state, item, raw, restart=True):
+    path = local_cache_path(item["id"])
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    previous = path.read_bytes() if path.exists() else None
+    write_private(path, raw.encode("utf-8"), 0o600)
+    try:
+        if state["active_id"] == item["id"]:
+            return install_subscription(state, raw, restart=restart)
+        save_subscriptions(state)
+        return {"ok": True, "message": "已刷新本地订阅"}
+    except Exception:
+        apply_file(path, previous)
+        raise
+
+
+def import_local(raw, name="本地订阅", url=""):
     state = load_subscriptions()
-    if not state["active_id"]:
-        return install_subscription(None, raw, restart=False)
-    state["active_id"] = None
-    return install_subscription(state, raw, restart=False)
+    if url:
+        subscription_domain(url)
+    item = dict(id=uuid.uuid4().hex, name=name.strip() or "本地订阅", source="local",
+                url=url, updated=int(time.time()), traffic=None)
+    state["subscriptions"].append(item)
+    state["active_id"] = item["id"]
+    result = save_local_content(state, item, raw, restart=False)
+    result["imported_id"] = item["id"]
+    return result
 
 
 def manage_subscription(action, item_id=None, name="", url=""):
     state = load_subscriptions()
     items = state["subscriptions"]
-    if action == "add":
+    adding = action == "add"
+    if adding:
         if any(row["url"] == url for row in items):
             raise ValueError("该订阅链接已保存")
         item = new_subscription(url, name)
@@ -1185,19 +1215,54 @@ def manage_subscription(action, item_id=None, name="", url=""):
         item = next((row for row in items if row["id"] == item_id), None)
         if not item:
             raise ValueError("未找到订阅")
+    local = item.get("source") == "local"
     active = state["active_id"] == item["id"]
     if action == "delete":
         if active:
             raise ValueError("请先切换到其他订阅，再删除当前订阅")
+        if local:
+            path = local_cache_path(item_id)
+            previous = path.read_bytes() if path.exists() else None
+            path.unlink(missing_ok=True)
         items.remove(item)
-        message = "已删除订阅"
+        try:
+            save_subscriptions(state)
+        except Exception:
+            if local and previous is not None:
+                write_private(path, previous, 0o600)
+            raise
+        return {"ok": True, "message": "已删除订阅"}
+    elif action == "link" and local:
+        if url:
+            subscription_domain(url)
+        item["url"] = url
+        message = "已更新本地订阅链接"
     elif action == "rename":
-        item["name"] = name.strip() or subscription_domain(item["url"])
+        item["name"] = name.strip() or (item["name"] if local else subscription_domain(item["url"]))
         message = "已修改订阅名称"
     elif action in ("add", "switch", "refresh"):
-        response = fetch_subscription(item["url"])
+        if local and action == "switch":
+            raw = local_cache_path(item_id).read_text(encoding="utf-8")
+            state["active_id"] = item_id
+            return install_subscription(state, raw)
+        if local and not item["url"]:
+            raise ValueError("未填写链接，请按 l 重新本地导入更新，或按 u 设置链接")
+        try:
+            response = fetch_subscription(item["url"])
+        except Exception as exc:
+            if adding:
+                raise RuntimeError(f"下载失败，可按 l 改用本地导入。{exc}") from exc
+            if local:
+                raise RuntimeError(f"刷新失败，已保留本地缓存。{exc}") from exc
+            raise
         raw, traffic = response if isinstance(response, tuple) else (response, None)
         item.update(updated=int(time.time()), traffic=traffic)
+        if local:
+            try:
+                normalize_subscription(raw)
+            except ValueError as exc:
+                raise ValueError(f"刷新失败，已保留本地缓存。{exc}") from exc
+            return save_local_content(state, item, raw)
         if action == "switch" or active:
             state["active_id"] = item["id"]
             return install_subscription(state, raw)
@@ -1212,7 +1277,7 @@ def manage_subscription(action, item_id=None, name="", url=""):
 def update_subscription(url):
     state = load_subscriptions()
     for item in state["subscriptions"]:
-        if item["url"] == url or (not url and item["id"] == state["active_id"]):
+        if (url and item["url"] == url) or (not url and item["id"] == state["active_id"]):
             return manage_subscription("switch", item["id"])
     if not url:
         raise ValueError("请填写订阅链接")
@@ -1237,6 +1302,12 @@ def set_mode(mode):
 def clean_runtime():
     stop_core()
     removed = []
+    cache = Path(BASE_DIR) / "subscriptions-cache"
+    if cache.is_dir() and not cache.is_symlink():
+        for path in cache.glob("*.yaml"):
+            if re.fullmatch(r"[0-9a-f]{32}", path.stem):
+                path.unlink()
+                removed.append(str(path.relative_to(BASE_DIR)))
     for name in ("config.yaml", "config-tun.yaml", "subscription.url", "subscriptions.json",
                  "clash.pid", "clash.log", "cache.db", "cache.db-shm",
                  "cache.db-wal", "panel.token"):
