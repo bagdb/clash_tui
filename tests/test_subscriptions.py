@@ -1,11 +1,52 @@
+import base64
 import curses
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
+from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
 import panel
 import tui
+
+
+class FetchSubscriptionTest(unittest.TestCase):
+    url = "https://a.example/sub"
+
+    def error(self, code):
+        return HTTPError(self.url, code, "rejected", {}, BytesIO())
+
+    @patch("panel.urllib.request.build_opener")
+    def test_user_agent_order_and_traffic(self, build):
+        agents = ["clash.meta/v1.19.32", "ClashforWindows/0.20.39", "clash-verge/v2.4.2"]
+        for codes in ([], [403], [403, 406]):
+            with self.subTest(codes=codes):
+                request = build.return_value.open
+                request.reset_mock()
+                body = base64.b64encode(b"trojan://pw@a.example:443#NodeA") if codes else b"proxies: []"
+                response = BytesIO(body)
+                response.headers = {"subscription-userinfo": "upload=1; download=2; total=10; expire=99"}
+                request.side_effect = [self.error(code) for code in codes] + [response]
+                raw, traffic = panel.fetch_subscription(self.url)
+                self.assertEqual([args[0].get_header("User-agent") for args, _ in request.call_args_list],
+                                 agents[:len(codes) + 1])
+                self.assertIn("NodeA" if codes else "proxies: []", panel.normalize_subscription(raw))
+                self.assertEqual(traffic, dict(upload=1, download=2, total=10, expire=99))
+
+    @patch("panel.urllib.request.build_opener")
+    def test_stop_on_last_attempt_or_other_error(self, build):
+        for codes in ([406, 403, 403], [403, 500], [404]):
+            with self.subTest(codes=codes):
+                request = build.return_value.open
+                request.reset_mock()
+                errors = [self.error(code) for code in codes]
+                request.side_effect = errors
+                with self.assertRaises(HTTPError) as raised:
+                    panel.fetch_subscription(self.url)
+                self.assertIs(raised.exception, errors[-1])
+                self.assertEqual(request.call_count, len(codes))
+                raised.exception.close()
 
 
 class SubscriptionTest(unittest.TestCase):

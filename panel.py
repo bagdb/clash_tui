@@ -719,13 +719,28 @@ def apply_subscription(raw_text):
     return {"ok": True, "message": "配置已更新（普通 + TUN 双份）", "nodes_hint": node_count}
 
 
+SUBSCRIPTION_USER_AGENTS = (
+    "clash.meta/v1.19.32",
+    "ClashforWindows/0.20.39",
+    "clash-verge/v2.4.2",
+)
+
+
 def fetch_subscription(url):
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "mihomo",
-        "Accept": "text/plain, application/yaml, application/x-yaml, */*"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 直连，不绕本机代理
-    with opener.open(req, timeout=30) as resp:
-        return resp.read().decode("utf-8", "ignore"), parse_traffic(resp.headers.get("subscription-userinfo"))
+    for attempt, ua in enumerate(SUBSCRIPTION_USER_AGENTS, start=1):
+        req = urllib.request.Request(url, headers={
+            "User-Agent": ua,
+            "Accept": "text/plain, application/yaml, application/x-yaml, */*"})
+        try:
+            resp = opener.open(req, timeout=30)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (403, 406) or attempt == len(SUBSCRIPTION_USER_AGENTS):
+                raise
+            exc.close()
+            continue
+        with resp as response:
+            return response.read().decode("utf-8", "ignore"), parse_traffic(response.headers.get("subscription-userinfo"))
 
 
 # ---------------------------------------------------------------- 内核控制接口
